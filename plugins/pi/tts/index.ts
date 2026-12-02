@@ -5,6 +5,7 @@ import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { acquire, releaseAllSync } from "./queue";
+import { deltaSince } from "./delta";
 
 const DEFAULT_API_URL = "https://velox.josevictor.me";
 
@@ -17,17 +18,16 @@ const AUTO_SPEAK = () => /^(1|true|yes|on)$/i.test(process.env.TTS_AUTO_SPEAK ||
 // /v1/audio/speech rejects input above 4096 chars; stay under it.
 const MAX_SPEECH_CHARS = 4000;
 
-// Earlier turns sent along so the summary can resolve references.
-const CONTEXT_MESSAGES = 4;
-const CONTEXT_CHARS = 6000;
+// Each run's transcript is capped so a long step still fits one request.
+const DELTA_CHARS = 20000;
 
 const SUMMARY_PROMPT =
-  "You turn a coding assistant's latest message into a short spoken update " +
-  "for text-to-speech. Say only what the latest message tells the user right " +
-  "now: what was just done or found, and any question or decision left for " +
-  "them. Use the earlier conversation only to understand what the latest " +
-  "message refers to; never recap it. If the latest message recaps the whole " +
-  "session, keep only its outcome and what is new. 1-3 short, casual spoken " +
+  "You turn one step of a coding assistant's work into a short spoken update " +
+  "for text-to-speech. The transcript holds everything that happened since the " +
+  "assistant last stopped: the user's request, the tools it ran, and its reply. " +
+  "Say only what changed in this step: what was just done or found, and any " +
+  "question or decision left for the user. Never recap earlier work or the " +
+  "session as a whole, even if the reply does. 1-3 short, casual spoken " +
   "sentences, like telling a colleague. No markdown, no code, no lists, no file paths.";
 
 function apiUrl(): string {
@@ -87,29 +87,43 @@ function messageText(message: any): string {
     .trim();
 }
 
-type LastMessage = { id: string; text: string; context: string };
+/** One line of transcript for an entry: its text, or what tool it ran. */
+function entryLine(entry: any): string | undefined {
+  if (entry?.type !== "message") return undefined;
+  const message = entry.message;
+  if (message?.role === "user") {
+    const text = messageText(message);
+    return text && "User: " + text;
+  }
+  if (message?.role === "assistant") {
+    const calls = (Array.isArray(message.content) ? message.content : [])
+      .filter((block: any) => block?.type === "toolCall" && block.name)
+      .map((block: any) => "ran " + block.name + "(" + JSON.stringify(block.arguments ?? {}) + ")");
+    const text = messageText(message);
+    return [calls.join(", "), text].filter(Boolean).join(" — ") || undefined;
+  }
+  return undefined;
+}
+
+type Step = { key: string; transcript: string };
 
 /**
- * Latest assistant message on the current branch, with the few user and
- * assistant turns before it as context, or undefined.
+ * What the run that just settled appended to the current branch, as a
+ * transcript, or undefined when it added nothing. `from` is the branch index
+ * where that step begins.
  */
-function lastAssistantMessage(ctx: ExtensionContext): LastMessage | undefined {
-  const branch = ctx.sessionManager.getBranch();
-  let msg: { id: string; text: string } | undefined;
-  const context: string[] = [];
-  for (let i = branch.length - 1; i >= 0 && context.length < CONTEXT_MESSAGES; i--) {
-    const entry: any = branch[i];
-    const role = entry?.type === "message" ? entry.message?.role : undefined;
-    if (role !== "assistant" && role !== "user") continue;
-    const text = messageText(entry.message);
-    if (!text) continue;
-    if (!msg) {
-      if (role === "assistant") msg = { id: entry.id ?? text, text };
-    } else {
-      context.unshift((role === "user" ? "User: " : "Assistant: ") + text);
-    }
+function lastStep(ctx: ExtensionContext, from: number): Step | undefined {
+  const branch: any[] = ctx.sessionManager.getBranch();
+  const { from: start } = deltaSince(branch, from);
+  const lines: string[] = [];
+  for (const entry of branch.slice(start)) {
+    const line = entryLine(entry);
+    if (line) lines.push(line);
   }
-  return msg && { ...msg, context: context.join("\n\n").slice(-CONTEXT_CHARS) };
+  if (lines.length === 0) return undefined;
+  // The range, not the final message id: the same reply reached again after a
+  // rewind is a different step and must not reuse the earlier audio.
+  return { key: start + ":" + branch.length, transcript: lines.join("\n").slice(0, DELTA_CHARS) };
 }
 
 /** Spoken session label: the /name session name, else the project directory. */
@@ -117,13 +131,12 @@ function sessionLabel(ctx: ExtensionContext): string {
   return ctx.sessionManager.getSessionName()?.trim() || basename(ctx.cwd);
 }
 
-function summaryInput({ text, context }: LastMessage): string {
-  const latest = "Latest message (speak this):\n" + text.slice(0, 20000);
-  return context ? "Earlier conversation (context only):\n" + context + "\n\n" + latest : latest;
+function summaryInput(transcript: string): string {
+  return "Transcript of this step (speak only what it changed):\n" + transcript;
 }
 
-/** Ask Velox for a short spoken-style summary of the latest step. */
-async function summarize(msg: LastMessage, signal: AbortSignal): Promise<string> {
+/** Ask Velox for a short spoken-style summary of the step. */
+async function summarize(transcript: string, signal: AbortSignal): Promise<string> {
   const response = await veloxFetch(
     "/v1/chat/completions",
     {
@@ -133,7 +146,7 @@ async function summarize(msg: LastMessage, signal: AbortSignal): Promise<string>
           role: "system",
           content: SUMMARY_PROMPT + " Write the summary in " + TTS_LANGUAGE() + ".",
         },
-        { role: "user", content: summaryInput(msg) },
+        { role: "user", content: summaryInput(transcript) },
       ],
       max_tokens: 200,
     },
@@ -221,6 +234,10 @@ function play(file: string, signal: AbortSignal): Promise<void> {
 }
 
 // --- Session-scoped run state -----------------------------------------------
+
+// Branch index where the step that settled last begins; everything after it
+// is the step. `/speak` repeats that step, the next stop starts a new one.
+let stepStart = 0;
 
 let current: { controller: AbortController; file: string } | undefined;
 let runSeq = 0;
@@ -353,7 +370,7 @@ function startWave(ctx: ExtensionContext): () => void {
   return () => clearInterval(timer);
 }
 
-/** Manual trigger: speak the last reply, or stop if already speaking. */
+/** Manual trigger: speak the last step, or stop if already speaking. */
 async function speakLastMessage(ctx: ExtensionContext): Promise<void> {
   if (!ctx.hasUI) return; // print/json modes: no-op
 
@@ -364,14 +381,14 @@ async function speakLastMessage(ctx: ExtensionContext): Promise<void> {
     return;
   }
 
-  await startSpeaking(ctx);
+  await startSpeaking(ctx, stepStart);
 }
 
 /** Auto trigger: a new reply supersedes this session's own playback. */
-async function autoSpeak(ctx: ExtensionContext): Promise<void> {
+async function autoSpeak(ctx: ExtensionContext, from: number): Promise<void> {
   if (!AUTO_SPEAK() || !ctx.hasUI) return;
   stopCurrent();
-  await startSpeaking(ctx, true);
+  await startSpeaking(ctx, from, true);
 }
 
 /**
@@ -389,15 +406,15 @@ async function speakFiles(ctx: ExtensionContext, files: string[], signal: AbortS
   }
 }
 
-async function startSpeaking(ctx: ExtensionContext, chime = false): Promise<void> {
-  const msg = lastAssistantMessage(ctx);
-  if (!msg) {
+async function startSpeaking(ctx: ExtensionContext, from: number, chime = false): Promise<void> {
+  const step = lastStep(ctx, from);
+  if (!step) {
     ctx.ui.notify("tts: no assistant message yet", "warning");
     return;
   }
 
   const label = sessionLabel(ctx);
-  const cacheKey = `${msg.id}:${label}:${TTS_MODEL()}:${TTS_VOICE()}:${SUMMARY_MODEL()}:${TTS_LANGUAGE()}`;
+  const cacheKey = `${step.key}:${label}:${TTS_MODEL()}:${TTS_VOICE()}:${SUMMARY_MODEL()}:${TTS_LANGUAGE()}`;
   const controller = new AbortController();
   // The chime shares the ticket with the speech so nothing can play in between.
   const prelude: string[] = [];
@@ -436,7 +453,7 @@ async function startSpeaking(ctx: ExtensionContext, chime = false): Promise<void
   let cached = false;
   try {
     ctx.ui.setStatus("tts", "summarizing…");
-    const summary = await summarize(msg, controller.signal);
+    const summary = await summarize(step.transcript, controller.signal);
 
     ctx.ui.setStatus("tts", "synthesizing…");
     const audio = await synthesize((label + ". " + summary).slice(0, MAX_SPEECH_CHARS), controller.signal);
@@ -478,7 +495,11 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_settled", (_event, ctx) => {
     // Subagent panes (extensions/subagents) report to their launcher, not aloud.
     if (process.env.PI_SUBAGENT_TASK) return;
-    void autoSpeak(ctx).catch(() => {});
+    // The step is everything appended since the previous stop; advance the
+    // mark now so the next stop starts a new one.
+    const from = stepStart;
+    stepStart = ctx.sessionManager.getBranch().length;
+    void autoSpeak(ctx, from).catch(() => {});
   });
 
   pi.on("session_shutdown", () => {

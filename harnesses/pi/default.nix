@@ -74,8 +74,8 @@ let
           # (e.g. the hindsight_* tools).
           "AGENTS.md" = lib.optionalString (cfg.baseRules != "") cfg.baseRules;
         }
-        // (lib.optionalAttrs (cfg.settings != { }) {
-          "settings.json" = cfg.settings;
+        // (lib.optionalAttrs (piSettings != { }) {
+          "settings.json" = piSettings;
         })
         // (lib.optionalAttrs (cfg.models != { }) {
           "models.json" = cfg.models;
@@ -105,9 +105,14 @@ let
         }
         piAgentConfigs;
 
+      # Startup model. Layered over the runtime settings.json by the merge
+      # below, so it wins on every rebuild: a model picked with /model lasts
+      # only until the next switch. Change it here to change the default.
       piSettings = {
         skills = [ "skills" ];
         prompts = [ "prompts" ];
+        defaultProvider = "velox";
+        defaultModel = "glm-5-4";
       }
       // cfg.settings;
     in

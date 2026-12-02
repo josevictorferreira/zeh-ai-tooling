@@ -5,8 +5,8 @@ convenience: no tools, nothing enters the LLM conversation.
 
 ## Usage
 
-- `/speak` — summarize the last assistant message and speak it. Invoking it
-  again while busy stops the current playback.
+- `/speak` — summarize the last agent step (everything since its previous stop)
+  and speak it. Invoking it again while busy stops the current playback.
 - `ctrl+alt+s` — same action.
 - Auto mode: set `TTS_AUTO_SPEAK=1` to speak automatically every time the agent
   stops (reply finished, question asked, or run aborted). A brief chime alert
@@ -15,19 +15,22 @@ convenience: no tools, nothing enters the LLM conversation.
 
 ## Behavior
 
-1. Reads the latest assistant text from the current session branch.
+1. Reads the step that just finished: everything the agent appended to the
+   session since it last stopped (the user's request, each tool call it made
+   and its reply). The first stop of a session covers the whole branch.
 2. Only that step is summarized into 1–3 spoken sentences via Velox
    `POST /v1/chat/completions`, written in `TTS_LANGUAGE`, so a reply in
-   another language is translated before it is spoken. The last few user
-   and assistant turns go along as context so references make sense; they
-   are not recapped.
+   another language is translated before it is spoken. The summarizer is told
+   to say only what this step changed: it must not recap earlier work or the
+   session as a whole, even when the reply itself does (a final reply often
+   recaps the whole run).
 3. The summary is prefixed with the session label: the name set with
    `/name`, or the project directory name when the session is unnamed.
 4. Speech is synthesized with Velox `POST /v1/audio/speech` (wav), cached
-   in a temp file keyed by the message ID, session label and configuration, and played
-   locally. Re-running `/speak` on the same message reuses the cached audio
-   without making summarization or TTS API calls. Cached files are cleaned up on
-   session shutdown or process exit.
+   in a temp file keyed by the step's position in the branch, session label
+   and configuration, and played locally. Re-running `/speak` on the same step
+   reuses the cached audio without making summarization or TTS API calls. Cached
+   files are cleaned up on session shutdown or process exit.
 5. Playback waits for its turn in a queue shared with every other pi and
    Claude Code session of the user (see below), so two agents never talk over
    each other. The status bar shows `queued…` while waiting.
@@ -74,4 +77,5 @@ The same protocol is implemented by the Claude Code `voice` plugin
 
 ## Tests
 
-`bun run test` runs the queue's pure ordering logic under `node --test`.
+`bun run test` runs the queue's ordering logic and the step-boundary
+(`deltaSince`) logic under `node --test`.
