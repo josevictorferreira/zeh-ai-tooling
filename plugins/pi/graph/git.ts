@@ -76,6 +76,15 @@ export function diffStat(cwd: string, fromSha: string, toSha: string): string {
   return r.ok ? r.stdout : "";
 }
 
+export function isAncestor(cwd: string, ancestorSha: string, descendantRef = "HEAD"): boolean {
+  return runGit(cwd, ["merge-base", "--is-ancestor", ancestorSha, descendantRef]).ok;
+}
+
+export function isCleanWorktree(worktreeDir: string): boolean {
+  const status = runGit(worktreeDir, ["status", "--porcelain"]);
+  return status.ok && status.stdout.length === 0;
+}
+
 export function isMergeInProgress(worktreeDir: string): boolean {
   return runGit(worktreeDir, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]).ok;
 }
