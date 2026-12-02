@@ -131,12 +131,30 @@ async function readOverride(name: string): Promise<{ frontmatter: Record<string,
   }
 }
 
-/** Built-in merged with its override, or a user-defined type. Throws for unknown names. */
+const TYPES_KEY = Symbol.for("my-pi-agent-plugins.subagents.types");
+
+function registeredTypes(): Map<string, SubagentType> {
+  const g = globalThis as unknown as Record<symbol, Map<string, SubagentType> | undefined>;
+  if (!g[TYPES_KEY]) g[TYPES_KEY] = new Map();
+  return g[TYPES_KEY]!;
+}
+
+/** Register additional subagent types (shared across extension module graphs via globalThis). */
+export function registerTypes(defs: SubagentType[] | Record<string, SubagentType>): void {
+  const map = registeredTypes();
+  const list = Array.isArray(defs) ? defs : Object.values(defs);
+  for (const def of list) {
+    map.set(def.name, def);
+  }
+}
+
+/** Built-in or registered type merged with its override, or a user-defined type. Throws for unknown names. */
 export async function resolveType(name: string): Promise<SubagentType> {
-  const builtin = BUILTIN_TYPES[name];
+  const builtin = BUILTIN_TYPES[name] ?? registeredTypes().get(name);
   const override = await readOverride(name);
   if (!builtin && !override) {
-    throw new Error("unknown subagent type \"" + name + "\"; known: " + Object.keys(BUILTIN_TYPES).join(", ") +
+    const known = [...new Set([...Object.keys(BUILTIN_TYPES), ...registeredTypes().keys()])];
+    throw new Error("unknown subagent type \"" + name + "\"; known: " + known.join(", ") +
       " (user types live in " + overridesDir() + "/<type>.md)");
   }
   const fm = override?.frontmatter ?? {};

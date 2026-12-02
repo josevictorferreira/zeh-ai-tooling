@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readFile } from "node:fs/promises";
 import { Type } from "typebox";
-import { closeTask, launchTask, rootOf, sendToTask, tmuxName } from "./api";
+import { closeTask, defaultStateCwd, launchTask, rootOf, sendToTask, tmuxName } from "./api";
 import { registerChild } from "./child";
 import {
   isTerminal,
@@ -79,6 +79,8 @@ export default function (pi: ExtensionAPI) {
   const exec: Exec = (command, args, options) => pi.exec(command, args, options);
   const mine = (ctx: ExtensionContext, tree: TaskRecord[]) =>
     tree.filter((t) => t.parentSessionId === ctx.sessionManager.getSessionId());
+  const mineUnmanaged = (ctx: ExtensionContext, tree: TaskRecord[]) =>
+    mine(ctx, tree).filter((t) => !t.managed);
 
   // ---- poller: watches this process's tasks and hands finished turns back ----
   const handed = new Map<string, number>(); // taskId -> last turn handed back
@@ -144,7 +146,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   async function openTasks(ctx: ExtensionContext): Promise<TaskRecord[]> {
-    return mine(ctx, await listTree(ctx.cwd, rootOf(ctx))).filter((t) => !isTerminal(t.status));
+    return mineUnmanaged(ctx, await listTree(defaultStateCwd(ctx), rootOf(ctx))).filter((t) => !isTerminal(t.status));
   }
 
   async function tick(): Promise<void> {
@@ -154,6 +156,7 @@ export default function (pi: ExtensionAPI) {
     ticking = true;
     let next: number | undefined = POLL_MS;
     try {
+      const stateCwd = defaultStateCwd(ctx);
       const root = rootOf(ctx);
       const tasks = await openTasks(ctx);
       if (tasks.length === 0) {
@@ -163,8 +166,8 @@ export default function (pi: ExtensionAPI) {
       const panes = await livePanes(exec);
       for (const t of tasks) {
         if (waited.has(t.id)) continue; // subagent_wait returns it instead
-        const ready = await takeReady(ctx.cwd, root, t, panes);
-        if (ready) await handBack(ctx.cwd, ready);
+        const ready = await takeReady(stateCwd, root, t, panes);
+        if (ready) await handBack(stateCwd, ready);
       }
       // Idle tasks only change when their launcher sends them something, and
       // subagent_send restarts the fast poll; a closed pane is still noticed.
@@ -246,8 +249,9 @@ export default function (pi: ExtensionAPI) {
       taskId: Type.Optional(Type.String({ description: "Task id or unique prefix (at least 4 characters). Omit for the overview." })),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
+      const stateCwd = defaultStateCwd(ctx);
       const root = rootOf(ctx);
-      const own = mine(ctx, await listTree(ctx.cwd, root));
+      const own = mineUnmanaged(ctx, await listTree(stateCwd, root));
       if (!params.taskId) {
         if (own.length === 0) return text("no subagents launched from this session", { tasks: [] });
         return text(own.map(describe).join("\n"), { tasks: own.map((t) => ({ id: t.id, status: t.status, turns: t.turns })) });
@@ -258,7 +262,7 @@ export default function (pi: ExtensionAPI) {
       } catch (err) {
         return fail((err as Error).message);
       }
-      const result = await readResult(ctx.cwd, root, t.id, CHECK_CAP);
+      const result = await readResult(stateCwd, root, t.id, CHECK_CAP);
       const tail = await toolCallTail(t.sessionFile, 10);
       const lines = [
         describe(t),
@@ -283,6 +287,7 @@ export default function (pi: ExtensionAPI) {
       timeoutSeconds: Type.Optional(Type.Number({ minimum: 1, maximum: WAIT_MAX_S, description: "Give up after this long (default " + WAIT_DEFAULT_S + ")." })),
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
+      const stateCwd = defaultStateCwd(ctx);
       const root = rootOf(ctx);
       const open = await openTasks(ctx);
       let targets: TaskRecord[];
@@ -299,7 +304,7 @@ export default function (pi: ExtensionAPI) {
       // when nothing else is pending, and otherwise leave them out of the wait.
       const settled = targets.filter((t) => t.status === "idle" && t.turns > 0 && t.turns <= (handed.get(t.id) ?? 0) && !sent.has(t.id));
       if (settled.length === targets.length) {
-        const parts = await Promise.all(settled.map((t) => formatReady(ctx.cwd, { task: t, note: "is idle after turn " + t.turns + " (already reported as a subagent-result message)", fresh: true })));
+        const parts = await Promise.all(settled.map((t) => formatReady(stateCwd, { task: t, note: "is idle after turn " + t.turns + " (already reported as a subagent-result message)", fresh: true })));
         return text(parts.join("\n\n---\n\n"), { ready: settled.map((t) => t.id) });
       }
       const ids = [...new Set(targets.filter((t) => !settled.includes(t)).map((t) => t.id))];
@@ -311,20 +316,20 @@ export default function (pi: ExtensionAPI) {
           const ready: Ready[] = [];
           let stillOpen = 0;
           for (const id of ids) {
-            const t = await readTask(ctx.cwd, root, id);
+            const t = await readTask(stateCwd, root, id);
             if (!t || isTerminal(t.status)) continue;
             stillOpen++;
-            const r = await takeReady(ctx.cwd, root, t, panes);
+            const r = await takeReady(stateCwd, root, t, panes);
             if (r) ready.push(r);
           }
           if (ready.length === 0 && stillOpen === 0) return text("every subagent waited for was closed", { ready: [] });
           if (ready.length > 0) {
-            const parts = await Promise.all(ready.map((r) => formatReady(ctx.cwd, r)));
+            const parts = await Promise.all(ready.map((r) => formatReady(stateCwd, r)));
             return text(parts.join("\n\n---\n\n"), { ready: ready.map((r) => r.task.id) });
           }
           await new Promise((r) => setTimeout(r, POLL_MS));
         }
-        const now = (await Promise.all(ids.map((id) => readTask(ctx.cwd, root, id)))).filter((t): t is TaskRecord => !!t);
+        const now = (await Promise.all(ids.map((id) => readTask(stateCwd, root, id)))).filter((t): t is TaskRecord => !!t);
         return text((signal?.aborted ? "wait cancelled" : "timed out") + "; still running:\n" + now.map(describe).join("\n"),
           { ready: [], timedOut: !signal?.aborted });
       } finally {
@@ -349,11 +354,12 @@ export default function (pi: ExtensionAPI) {
       message: Type.String({ minLength: 1, description: "The message, as a user would type it to that subagent." }),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
+      const stateCwd = defaultStateCwd(ctx);
       const root = rootOf(ctx);
       let t: TaskRecord;
       try {
-        t = resolveTaskId(mine(ctx, await listTree(ctx.cwd, root)), params.taskId);
-        await sendToTask({ exec, ctx }, t.id, params.message);
+        t = resolveTaskId(mineUnmanaged(ctx, await listTree(stateCwd, root)), params.taskId);
+        await sendToTask({ exec, ctx }, t.id, params.message, { stateCwd });
       } catch (err) {
         return fail((err as Error).message);
       }
@@ -371,17 +377,18 @@ export default function (pi: ExtensionAPI) {
       taskId: Type.String({ description: "Task id or unique prefix." }),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
+      const stateCwd = defaultStateCwd(ctx);
       const root = rootOf(ctx);
-      const tree = await listTree(ctx.cwd, root);
+      const tree = await listTree(stateCwd, root);
       let t: TaskRecord;
       try {
-        t = resolveTaskId(mine(ctx, tree), params.taskId);
+        t = resolveTaskId(mineUnmanaged(ctx, tree), params.taskId);
       } catch (err) {
         return fail((err as Error).message);
       }
       if (t.status === "closed") return text(shortId(t.id) + " was already closed", { taskId: t.id });
       try {
-        const closedIds = await closeTask({ exec, ctx }, t, { tree });
+        const closedIds = await closeTask({ exec, ctx }, t, { stateCwd, tree });
         for (const id of closedIds) handed.set(id, Number.MAX_SAFE_INTEGER);
         const closed = closedIds.map(shortId);
         return text("closed " + closed.join(", "), { taskId: t.id, closed });
@@ -395,10 +402,11 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("subagents", {
     description: "List this session's subagent tree (--all: every root recorded for this directory)",
     handler: async (args, ctx: ExtensionCommandContext) => {
-      const roots = /(^|\s)--all(\s|$)/.test(args) ? await listRoots(ctx.cwd) : [rootOf(ctx)];
+      const stateCwd = defaultStateCwd(ctx);
+      const roots = /(^|\s)--all(\s|$)/.test(args) ? await listRoots(stateCwd) : [rootOf(ctx)];
       const lines: string[] = [];
       for (const root of roots) {
-        const tree = await listTree(ctx.cwd, root);
+        const tree = await listTree(stateCwd, root);
         if (roots.length > 1) lines.push("root " + shortId(root) + " (" + tree.length + " tasks)");
         const render = (parent: string, depth: number) => {
           for (const t of tree.filter((x) => x.parentSessionId === parent)) {
@@ -409,7 +417,7 @@ export default function (pi: ExtensionAPI) {
         render(root, 0);
         if (tree.length === 0 && roots.length === 1) lines.push("no subagents in this session");
       }
-      if (roots.length === 0) lines.push("no subagent history for " + ctx.cwd);
+      if (roots.length === 0) lines.push("no subagent history for " + stateCwd);
       const name = await findSession(exec, rootOf(ctx));
       if (name) lines.push("", "panes live in tmux session " + name + " (tmux attach -t " + shellQuote("=" + name) + ")");
       ctx.ui.notify(lines.join("\n"), "info");
@@ -419,12 +427,13 @@ export default function (pi: ExtensionAPI) {
   // ---- shutdown: nobody is left to collect orphaned subagents ----
   pi.on("session_shutdown", async (_event, ctx) => {
     stopPoller();
+    const stateCwd = defaultStateCwd(ctx);
     const root = rootOf(ctx);
-    const tree = await listTree(ctx.cwd, root);
+    const tree = await listTree(stateCwd, root);
     for (const t of mine(ctx, tree)) {
       if (t.status === "closed") continue;
       try {
-        const closedIds = await closeTask({ exec, ctx }, t, { tree });
+        const closedIds = await closeTask({ exec, ctx }, t, { stateCwd, tree });
         for (const id of closedIds) handed.set(id, Number.MAX_SAFE_INTEGER);
       } catch {
         // best effort; the pane may already be gone

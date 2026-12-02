@@ -68,6 +68,8 @@ export interface LaunchOptions {
   env?: Record<string, string>;
   /** tmux window name inside the root's session; defaults to "subagents". */
   window?: string;
+  /** Owned by another extension (skipped by subagents poller and model-facing tools). */
+  managed?: boolean;
   /** Extra extension entry paths to pass with `-e` when running outside Pi's discovery dirs. */
   extensions?: string[];
 }
@@ -203,6 +205,7 @@ export async function launchTask(deps: SubagentDeps, opts: LaunchOptions): Promi
     fallbackModel: type.fallbackModel,
     status: "starting",
     turns: 0,
+    ...(opts.managed ? { managed: true } : {}),
     createdAt: now,
     updatedAt: now,
   };

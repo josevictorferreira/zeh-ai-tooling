@@ -46,15 +46,16 @@ export function registerChild(pi: ExtensionAPI, taskId: string, rootSessionId: s
   let inboxTimer: ReturnType<typeof setInterval> | undefined;
   let polling = false;
 
+  const stateCwd = (ctx: ExtensionContext) => process.env.PI_SUBAGENT_STATE_CWD ?? ctx.cwd;
   const patch = (ctx: ExtensionContext, fields: Parameters<typeof updateTask>[3]) =>
-    updateTask(ctx.cwd, rootSessionId, taskId, fields);
+    updateTask(stateCwd(ctx), rootSessionId, taskId, fields);
 
   async function pollInbox(): Promise<void> {
     const ctx = current;
     if (!ctx || polling) return;
     polling = true;
     try {
-      const { entries, offset } = await readInboxFrom(ctx.cwd, rootSessionId, taskId, inboxOffset);
+      const { entries, offset } = await readInboxFrom(stateCwd(ctx), rootSessionId, taskId, inboxOffset);
       inboxOffset = offset;
       let busy = !ctx.isIdle();
       for (const entry of entries) {
@@ -73,7 +74,7 @@ export function registerChild(pi: ExtensionAPI, taskId: string, rootSessionId: s
    * without one retry the same model after RETRY_DELAY_MS. True when a retry was started.
    */
   async function tryFallback(ctx: ExtensionContext, errorMessage: string | undefined): Promise<boolean> {
-    const record = await readTask(ctx.cwd, rootSessionId, taskId);
+    const record = await readTask(stateCwd(ctx), rootSessionId, taskId);
     if (!record || record.fellBack || record.retried) return false;
     if (!record.fallbackModel) {
       await patch(ctx, { retried: true, status: "running" });
@@ -90,7 +91,7 @@ export function registerChild(pi: ExtensionAPI, taskId: string, rootSessionId: s
       ? ctx.modelRegistry.find(record.fallbackModel.slice(0, slash), record.fallbackModel.slice(slash + 1))
       : undefined;
     if (!model) {
-      await writeResult(ctx.cwd, rootSessionId, taskId,
+      await writeResult(stateCwd(ctx), rootSessionId, taskId,
         "[provider error] " + (errorMessage ?? "unknown error") + "\n\nfallback model " + record.fallbackModel + " not found; no retry.");
       return false;
     }
@@ -121,17 +122,17 @@ export function registerChild(pi: ExtensionAPI, taskId: string, rootSessionId: s
       const text = last.stopReason === "error"
         ? "[provider error] " + (last.errorMessage ?? "unknown error") + (last.text ? "\n\n" + last.text : "")
         : last.text;
-      await writeResult(ctx.cwd, rootSessionId, taskId, text);
+      await writeResult(stateCwd(ctx), rootSessionId, taskId, text);
       if (last.stopReason === "error" && (await tryFallback(ctx, last.errorMessage))) return;
     }
-    const record = await readTask(ctx.cwd, rootSessionId, taskId);
+    const record = await readTask(stateCwd(ctx), rootSessionId, taskId);
     await patch(ctx, { turns: (record?.turns ?? 0) + 1, status: "idle", lastStopReason: last?.stopReason });
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
     if (inboxTimer) clearInterval(inboxTimer);
     inboxTimer = undefined;
-    const record = await readTask(ctx.cwd, rootSessionId, taskId);
+    const record = await readTask(stateCwd(ctx), rootSessionId, taskId);
     if (record && !record.closedAt) await patch(ctx, { status: "exited" });
   });
 }
