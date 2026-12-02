@@ -1,28 +1,21 @@
-import { getAgentDir, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { access, readFile } from "node:fs/promises";
-import { basename, delimiter, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { readFile } from "node:fs/promises";
 import { Type } from "typebox";
+import { closeTask, launchTask, rootOf, sendToTask, tmuxName } from "./api";
 import { registerChild } from "./child";
 import {
-  appendInbox,
-  descendantsOf,
   isTerminal,
   listRoots,
   listTree,
-  newTaskId,
   readResult,
   readTask,
-  removeTask,
   resolveTaskId,
   shortId,
   updateTask,
-  writeSystemPrompt,
-  writeTask,
   type TaskRecord,
 } from "./state";
-import { findSession, killPane, killSessionIfEmpty, livePanes, paneSession, renameSession, serverEnvironment, shellQuote, spawnPane, type Exec } from "./tmux";
-import { buildSystemPrompt, BUILTIN_TYPES, describeType, resolveSkills, resolveType } from "./types";
+import { findSession, killSessionIfEmpty, livePanes, renameSession, shellQuote, type Exec } from "./tmux";
+import { BUILTIN_TYPES, describeType } from "./types";
 
 // Subagents: delegate work to separate interactive `pi` processes in tmux
 // panes. Every Pi process gets the launcher role (tools + /subagents); a
@@ -34,13 +27,8 @@ const POLL_MS = 1500;
 const IDLE_POLL_MS = 10_000;
 const HANDBACK_CAP = 16 * 1024;
 const CHECK_CAP = 64 * 1024;
-const CLOSE_WAIT_MS = 3000;
 const WAIT_DEFAULT_S = 600;
 const WAIT_MAX_S = 3600;
-// Launches per type in this process, for round-robin over a type's model list.
-const launchCount = new Map<string, number>();
-// Set per pane by the launcher or by tmux itself; never forwarded from the launcher.
-const NOT_FORWARDED = /^(PI_SUBAGENT_.*|TMUX|TMUX_PANE|TERM|TERM_PROGRAM|TERM_PROGRAM_VERSION|SHLVL|PWD|OLDPWD|_)$/;
 
 function text(message: string, details: Record<string, unknown> = {}) {
   return { content: [{ type: "text" as const, text: message }], details };
@@ -48,44 +36,6 @@ function text(message: string, details: Record<string, unknown> = {}) {
 
 function fail(message: string) {
   return text("subagents: " + message, { error: message });
-}
-
-/**
- * Extra `-e` for the child when Pi would not discover this extension there on
- * its own: discovery covers <agentDir>/extensions, installed packages under
- * <agentDir>, and <cwd>/.pi/extensions; a repo checkout loaded with `-e` is
- * not covered. Pi dedupes extension paths by string, so passing `-e` for a
- * discoverable copy would load (and register) everything twice. When a copy is
- * also installed, the launcher itself can only have started with `-ne` (both
- * copies would conflict), so the child mirrors that.
- */
-async function childExtensionArgs(cwd: string): Promise<string[]> {
-  const own = fileURLToPath(import.meta.url);
-  const discovered = [resolve(getAgentDir(), "extensions"), join(resolve(cwd), ".pi", "extensions")];
-  if (discovered.some((dir) => own.startsWith(dir + "/")) || own.startsWith(resolve(getAgentDir()) + "/")) return [];
-  for (const dir of discovered) {
-    try {
-      await access(join(dir, "subagents", "index.ts"));
-      return ["-ne", "-e", own];
-    } catch {
-      // no installed copy here
-    }
-  }
-  return ["-e", own];
-}
-
-async function findOnPath(binary: string): Promise<string | undefined> {
-  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
-    if (!dir) continue;
-    const candidate = join(dir, binary);
-    try {
-      await access(candidate);
-      return candidate;
-    } catch {
-      // keep looking
-    }
-  }
-  return undefined;
 }
 
 /** Last `limit` tool calls recorded in a child's session file, as "name(args)". */
@@ -116,23 +66,6 @@ async function toolCallTail(sessionFile: string | undefined, limit: number): Pro
   return calls.slice(-limit);
 }
 
-/**
- * Launcher variables the pane would not get: tmux starts panes from its
- * server's environment, which may predate the shell that set API keys. With no
- * server running, tmux starts one from this process's environment, so nothing
- * needs forwarding.
- */
-async function forwardedEnv(exec: Exec): Promise<Record<string, string>> {
-  const server = await serverEnvironment(exec);
-  if (!server) return {};
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value === undefined || NOT_FORWARDED.test(key) || server.get(key) === value) continue;
-    env[key] = value;
-  }
-  return env;
-}
-
 function describe(t: TaskRecord): string {
   return shortId(t.id) + " " + t.type + " \"" + t.title + "\" " + t.status + " turns=" + t.turns +
     (t.model ? " " + t.model : "") + (t.fellBack ? " (fell back)" : "") + (t.retried ? " (retried)" : "");
@@ -144,16 +77,8 @@ export default function (pi: ExtensionAPI) {
   if (childTaskId && envRoot) registerChild(pi, childTaskId, envRoot);
 
   const exec: Exec = (command, args, options) => pi.exec(command, args, options);
-  const rootOf = (ctx: ExtensionContext) => envRoot ?? ctx.sessionManager.getSessionId();
   const mine = (ctx: ExtensionContext, tree: TaskRecord[]) =>
     tree.filter((t) => t.parentSessionId === ctx.sessionManager.getSessionId());
-  // Name for a root's tmux session: under the launcher's own tmux session, after the pi session name (or cwd).
-  const tmuxName = async (ctx: ExtensionContext, label = pi.getSessionName()) => {
-    const parent = await paneSession(exec, process.env.TMUX_PANE);
-    return (parent ? parent + "/" : "") + "pi-" + (label?.trim() || basename(ctx.cwd)).slice(0, 40);
-  };
-  // Launches run one at a time so parallel ones share a single new session.
-  let spawning: Promise<unknown> = Promise.resolve();
 
   // ---- poller: watches this process's tasks and hands finished turns back ----
   const handed = new Map<string, number>(); // taskId -> last turn handed back
@@ -267,25 +192,6 @@ export default function (pi: ExtensionAPI) {
     pollCtx = undefined;
   }
 
-  // ---- close: descendants first, then the pane, then the record ----
-  async function closeTask(ctx: ExtensionContext, t: TaskRecord, tree: TaskRecord[]): Promise<string[]> {
-    const closed: string[] = [];
-    for (const d of descendantsOf(tree, t.id)) {
-      if (d.status !== "closed") closed.push(...(await closeTask(ctx, d, [])));
-    }
-    if (t.paneId && t.status !== "closed") {
-      await killPane(exec, t.paneId);
-      const deadline = Date.now() + CLOSE_WAIT_MS;
-      while (Date.now() < deadline && (await livePanes(exec)).has(t.paneId)) {
-        await new Promise((r) => setTimeout(r, 200));
-      }
-    }
-    await updateTask(ctx.cwd, t.rootSessionId, t.id, { status: "closed", closedAt: new Date().toISOString() });
-    handed.set(t.id, Number.MAX_SAFE_INTEGER);
-    closed.push(shortId(t.id));
-    return closed;
-  }
-
   // ---- tools ----
   pi.registerTool({
     name: "subagent_launch",
@@ -309,95 +215,22 @@ export default function (pi: ExtensionAPI) {
       model: Type.Optional(Type.String({ minLength: 1, description: "\"provider/id\" for this launch only, replacing the type's model. Only when the user asks for a specific model." })),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
-      let type;
-      let skills: string[] | undefined;
+      let launched;
       try {
-        type = await resolveType(params.type);
-        skills = await resolveSkills(type.skills, ctx.cwd);
+        launched = await launchTask(
+          { exec, ctx },
+          { type: params.type, title: params.title, prompt: params.prompt, model: params.model },
+        );
       } catch (err) {
         return fail((err as Error).message);
       }
-      const [piBin, tmuxBin] = await Promise.all([findOnPath("pi"), findOnPath("tmux")]);
-      if (!piBin) return fail("`pi` not found on PATH");
-      if (!tmuxBin) return fail("`tmux` not found on PATH");
-
-      const root = rootOf(ctx);
-      const id = newTaskId();
-      const now = new Date().toISOString();
-      let model = params.model;
-      if (!model && type.models) {
-        const n = launchCount.get(type.name) ?? 0;
-        launchCount.set(type.name, n + 1);
-        model = type.models[n % type.models.length];
-      }
-      if (model) {
-        const slash = model.indexOf("/");
-        if (slash <= 0 || !ctx.modelRegistry.find(model.slice(0, slash), model.slice(slash + 1))) {
-          return fail("unknown model \"" + model + "\"; expected \"provider/id\" of a configured model");
-        }
-      }
-      model ??= ctx.model ? ctx.model.provider + "/" + ctx.model.id : undefined;
-      const record: TaskRecord = {
-        id,
-        parentSessionId: ctx.sessionManager.getSessionId(),
-        rootSessionId: root,
-        type: type.name,
-        title: params.title,
-        prompt: params.prompt,
-        model,
-        fallbackModel: type.fallbackModel,
-        status: "starting",
-        turns: 0,
-        createdAt: now,
-        updatedAt: now,
-      };
-      let systemFile: string;
-      try {
-        systemFile = await writeSystemPrompt(ctx.cwd, root, id, buildSystemPrompt(type));
-        await writeTask(ctx.cwd, record);
-      } catch (err) {
-        return fail("cannot write task files: " + (err as Error).message);
-      }
-
-      const argv = [
-        piBin, "--session-id", id, "-n", type.name + ": " + params.title,
-        // the pane cannot answer pi's project-trust prompt; reuse the launcher's decision
-        ctx.isProjectTrusted() ? "--approve" : "--no-approve",
-        ...(await childExtensionArgs(ctx.cwd)),
-        ...(model ? ["--model", model] : []),
-        ...(type.tools ? ["--tools", type.tools.join(",")] : []),
-        ...(skills ? ["--no-skills", ...skills.flatMap((p) => ["--skill", p])] : []),
-        "--append-system-prompt", systemFile,
-        "--", params.prompt,
-      ];
-      let paneId: string;
-      let name: string;
-      try {
-        const spawn = spawning.then(async () => spawnPane(exec, {
-          root,
-          name: await tmuxName(ctx),
-          cwd: ctx.cwd,
-          env: {
-            ...(await forwardedEnv(exec)),
-            PI_SUBAGENT_TASK: id,
-            PI_SUBAGENT_ROOT: root,
-            PI_SUBAGENT_PARENT: record.parentSessionId,
-          },
-          command: argv.map(shellQuote).join(" "),
-        }));
-        spawning = spawn.catch(() => undefined);
-        ({ paneId, session: name } = await spawn);
-      } catch (err) {
-        await removeTask(ctx.cwd, root, id);
-        return fail((err as Error).message);
-      }
-      await updateTask(ctx.cwd, root, id, { paneId });
       startPoller(ctx);
+      const { record, paneId, tmuxSession, type } = launched;
       return text(
-        "launched " + type.name + " \"" + params.title + "\" as " + shortId(id) + " in tmux session " + name + " pane " + paneId +
-          (model ? " with " + model : "") + ", tools: " + (type.tools ? type.tools.join(", ") : "all") +
+        "launched " + type.name + " \"" + params.title + "\" as " + shortId(record.id) + " in tmux session " + tmuxSession + " pane " + paneId +
+          (record.model ? " with " + record.model : "") + ", tools: " + (type.tools ? type.tools.join(", ") : "all") +
           ". Its result will arrive as a subagent-result message.",
-        { taskId: id, paneId, tmuxSession: name, model, tools: type.tools },
+        { taskId: record.id, paneId, tmuxSession, model: record.model, tools: type.tools },
       );
     },
   });
@@ -520,11 +353,10 @@ export default function (pi: ExtensionAPI) {
       let t: TaskRecord;
       try {
         t = resolveTaskId(mine(ctx, await listTree(ctx.cwd, root)), params.taskId);
+        await sendToTask({ exec, ctx }, t.id, params.message);
       } catch (err) {
         return fail((err as Error).message);
       }
-      if (isTerminal(t.status)) return fail("subagent " + shortId(t.id) + " is " + t.status + "; launch a new one instead");
-      await appendInbox(ctx.cwd, root, t.id, params.message);
       sent.add(t.id);
       startPoller(ctx);
       return text("queued for " + shortId(t.id) + "; its reply will arrive as a subagent-result message", { taskId: t.id });
@@ -549,7 +381,9 @@ export default function (pi: ExtensionAPI) {
       }
       if (t.status === "closed") return text(shortId(t.id) + " was already closed", { taskId: t.id });
       try {
-        const closed = await closeTask(ctx, t, tree);
+        const closedIds = await closeTask({ exec, ctx }, t, { tree });
+        for (const id of closedIds) handed.set(id, Number.MAX_SAFE_INTEGER);
+        const closed = closedIds.map(shortId);
         return text("closed " + closed.join(", "), { taskId: t.id, closed });
       } catch (err) {
         return fail((err as Error).message);
@@ -590,7 +424,8 @@ export default function (pi: ExtensionAPI) {
     for (const t of mine(ctx, tree)) {
       if (t.status === "closed") continue;
       try {
-        await closeTask(ctx, t, tree);
+        const closedIds = await closeTask({ exec, ctx }, t, { tree });
+        for (const id of closedIds) handed.set(id, Number.MAX_SAFE_INTEGER);
       } catch {
         // best effort; the pane may already be gone
       }
@@ -601,6 +436,6 @@ export default function (pi: ExtensionAPI) {
   // ---- /name: keep the root's tmux session named after this pi session ----
   pi.on("session_info_changed", async (event, ctx) => {
     if (envRoot) return; // a subagent's name does not name the shared session
-    await renameSession(exec, rootOf(ctx), await tmuxName(ctx, event.name)).catch(() => undefined);
+    await renameSession(exec, rootOf(ctx), await tmuxName(exec, ctx, event.name)).catch(() => undefined);
   });
 }

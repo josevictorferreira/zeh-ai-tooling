@@ -39,6 +39,8 @@ export interface SpawnOptions {
   root: string;
   /** Name for the session when this root has none yet. */
   name: string;
+  /** tmux window name inside the root's session; defaults to WINDOW_NAME ("subagents"). */
+  window?: string;
   cwd: string;
   env: Record<string, string>;
   /** Shell command line, already quoted (see shellQuote). */
@@ -74,6 +76,7 @@ export function cleanName(name: string): string {
  * is left). A name already taken by another session gets the root id appended.
  */
 export async function spawnPane(exec: Exec, options: SpawnOptions): Promise<{ paneId: string; session: string }> {
+  const window = options.window ? cleanName(options.window) : WINDOW_NAME;
   const envArgs = Object.entries(options.env).flatMap(([k, v]) => ["-e", k + "=" + v]);
   const common = ["-c", options.cwd, ...envArgs, "-P", "-F", "#{pane_id}"];
   let session = await findSession(exec, options.root);
@@ -81,14 +84,14 @@ export async function spawnPane(exec: Exec, options: SpawnOptions): Promise<{ pa
   if (!session) {
     session = cleanName(options.name);
     if (await hasSession(exec, session)) session += "-" + options.root.slice(0, 8);
-    paneId = await tmux(exec, ["new-session", "-d", "-s", session, "-n", WINDOW_NAME, ...common, options.command]);
+    paneId = await tmux(exec, ["new-session", "-d", "-s", session, "-n", window, ...common, options.command]);
     await tmux(exec, ["set-option", "-t", paneId, ROOT_OPTION, options.root]);
   } else {
     try {
-      paneId = await tmux(exec, ["split-window", "-t", "=" + session + ":" + WINDOW_NAME, ...common, options.command]);
+      paneId = await tmux(exec, ["split-window", "-t", "=" + session + ":" + window, ...common, options.command]);
     } catch {
       // the window was closed or renamed: start a fresh one with the same name
-      paneId = await tmux(exec, ["new-window", "-t", "=" + session + ":", "-n", WINDOW_NAME, ...common, options.command]);
+      paneId = await tmux(exec, ["new-window", "-t", "=" + session + ":", "-n", window, ...common, options.command]);
     }
   }
   await exec("tmux", ["select-layout", "-t", paneId, "tiled"], { timeout: TIMEOUT });
