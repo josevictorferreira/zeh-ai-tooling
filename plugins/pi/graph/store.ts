@@ -1,0 +1,801 @@
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+
+// SQLite WAL state store for a graph run, plus atomic graph.json snapshot
+// export. Uses Node built-ins only and erasable TypeScript so cli.ts can run
+// directly under plain `node` without Pi or any build step.
+
+export type GraphStatus = "PLANNING" | "RUNNING" | "DONE";
+export type NodeState = "WAITING" | "WORKING" | "VALIDATING" | "DONE" | "FAILED" | "NEEDS_HUMAN";
+export type FailurePhase = "work" | "merge" | "validation" | "crash";
+export type FailureClass = "implementation" | "spec";
+export type SessionRole = "merge" | "work" | "validation";
+
+export const ALLOWED_TRANSITIONS: Record<NodeState, readonly NodeState[]> = {
+  WAITING: ["WORKING"],
+  WORKING: ["VALIDATING", "FAILED"],
+  VALIDATING: ["DONE", "FAILED"],
+  DONE: [],
+  FAILED: ["NEEDS_HUMAN"],
+  NEEDS_HUMAN: [],
+};
+
+export interface MetaRecord {
+  id: string;
+  goal: string;
+  status: GraphStatus;
+  base_branch: string | null;
+  base_sha: string | null;
+  result_sha: string | null;
+  max_parallel: number;
+  max_rework_depth: number;
+  node_timeout_min: number;
+  worktree_setup: string | null;
+  harness_pid: number | null;
+  created_at: string;
+  approved_at: string | null;
+  completed_at: string | null;
+}
+
+export interface NodeRecord {
+  id: string;
+  input_node_ids: string[];
+  task_description: string;
+  definition_of_done: string;
+  work_agent: string;
+  validator_agent: string;
+  work_model: string | null;
+  validator_model: string | null;
+  state: NodeState;
+  remediates: string | null;
+  remediated_by: string | null;
+  rework_depth: number;
+  max_rework_depth: number;
+  worktree_path: string | null;
+  branch_name: string | null;
+  start_sha: string | null;
+  commit_sha: string | null;
+  handoff_path: string | null;
+  verdict_path: string | null;
+  active_session_id: string | null;
+  respawns: number;
+  failure_phase: FailurePhase | null;
+  failure_class: FailureClass | null;
+  failure_reason: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost: number;
+}
+
+export interface SessionRecord {
+  id: string;
+  node_id: string;
+  role: SessionRole;
+  model: string | null;
+  session_file: string | null;
+  started_at: string;
+  ended_at: string | null;
+  outcome: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  cost: number;
+}
+
+export interface NodeWithSessions extends NodeRecord {
+  sessions: SessionRecord[];
+}
+
+export interface GraphSnapshot {
+  meta: MetaRecord;
+  nodes: NodeWithSessions[];
+}
+
+export interface GraphSettingsDraft {
+  max_parallel?: number;
+  max_rework_depth?: number;
+  node_timeout_min?: number;
+  worktree_setup?: string | null;
+}
+
+export interface NodeDraft {
+  id: string;
+  input_node_ids?: string[];
+  task_description: string;
+  definition_of_done: string;
+  work_agent?: string;
+  validator_agent?: string;
+  work_model?: string | null;
+  validator_model?: string | null;
+  max_rework_depth?: number;
+}
+
+export interface GraphDraft {
+  settings?: GraphSettingsDraft;
+  nodes: NodeDraft[];
+}
+
+export interface RemediationSpec {
+  id: string;
+  task_description: string;
+  definition_of_done: string;
+  work_agent?: string;
+  validator_agent?: string;
+  work_model?: string | null;
+  validator_model?: string | null;
+}
+
+export interface NewSessionRecord {
+  id: string;
+  node_id: string;
+  role: SessionRole;
+  model?: string | null;
+  session_file?: string | null;
+  started_at: string;
+}
+
+export interface CloseSessionPatch {
+  ended_at: string;
+  outcome: string;
+  input_tokens?: number;
+  output_tokens?: number;
+  cost?: number;
+  session_file?: string | null;
+  model?: string | null;
+}
+
+export type MetaPatch = Partial<Omit<MetaRecord, "id" | "goal" | "created_at">>;
+export type NodePatch = Partial<Omit<NodeRecord, "id" | "state">>;
+
+export interface Store {
+  db: DatabaseSync;
+  graphDir: string;
+  dbPath: string;
+  jsonPath: string;
+  close(): void;
+}
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS meta (
+  id TEXT PRIMARY KEY,
+  goal TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('PLANNING','RUNNING','DONE')),
+  base_branch TEXT,
+  base_sha TEXT,
+  result_sha TEXT,
+  max_parallel INTEGER NOT NULL DEFAULT 4,
+  max_rework_depth INTEGER NOT NULL DEFAULT 2,
+  node_timeout_min INTEGER NOT NULL DEFAULT 90,
+  worktree_setup TEXT,
+  harness_pid INTEGER,
+  created_at TEXT NOT NULL,
+  approved_at TEXT,
+  completed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS nodes (
+  id TEXT PRIMARY KEY,
+  input_node_ids TEXT NOT NULL DEFAULT '[]',
+  task_description TEXT NOT NULL,
+  definition_of_done TEXT NOT NULL,
+  work_agent TEXT NOT NULL DEFAULT 'builder',
+  validator_agent TEXT NOT NULL DEFAULT 'validator',
+  work_model TEXT,
+  validator_model TEXT,
+  state TEXT NOT NULL DEFAULT 'WAITING'
+    CHECK (state IN ('WAITING','WORKING','VALIDATING','DONE','FAILED','NEEDS_HUMAN')),
+  remediates TEXT REFERENCES nodes(id),
+  remediated_by TEXT REFERENCES nodes(id),
+  rework_depth INTEGER NOT NULL DEFAULT 0,
+  max_rework_depth INTEGER NOT NULL,
+  worktree_path TEXT,
+  branch_name TEXT,
+  start_sha TEXT,
+  commit_sha TEXT,
+  handoff_path TEXT,
+  verdict_path TEXT,
+  active_session_id TEXT,
+  respawns INTEGER NOT NULL DEFAULT 0,
+  failure_phase TEXT,
+  failure_class TEXT,
+  failure_reason TEXT,
+  started_at TEXT,
+  completed_at TEXT,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  estimated_cost REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  node_id TEXT NOT NULL REFERENCES nodes(id),
+  role TEXT NOT NULL CHECK (role IN ('merge','work','validation')),
+  model TEXT,
+  session_file TEXT,
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  outcome TEXT,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cost REAL NOT NULL DEFAULT 0
+);
+`;
+
+const NODE_PATCH_COLUMNS = new Set([
+  "input_node_ids",
+  "task_description",
+  "definition_of_done",
+  "work_agent",
+  "validator_agent",
+  "work_model",
+  "validator_model",
+  "remediates",
+  "remediated_by",
+  "rework_depth",
+  "max_rework_depth",
+  "worktree_path",
+  "branch_name",
+  "start_sha",
+  "commit_sha",
+  "handoff_path",
+  "verdict_path",
+  "active_session_id",
+  "respawns",
+  "failure_phase",
+  "failure_class",
+  "failure_reason",
+  "started_at",
+  "completed_at",
+  "input_tokens",
+  "output_tokens",
+  "estimated_cost",
+]);
+
+const META_PATCH_COLUMNS = new Set([
+  "status",
+  "base_branch",
+  "base_sha",
+  "result_sha",
+  "max_parallel",
+  "max_rework_depth",
+  "node_timeout_min",
+  "worktree_setup",
+  "harness_pid",
+  "approved_at",
+  "completed_at",
+]);
+
+function inTransaction<T>(db: DatabaseSync, fn: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = fn();
+    db.exec("COMMIT");
+    return result;
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // transaction may already be rolled back
+    }
+    throw err;
+  }
+}
+
+function hydrateNode(row: Record<string, unknown>): NodeRecord {
+  const inputsRaw = typeof row.input_node_ids === "string" ? row.input_node_ids : "[]";
+  return {
+    id: String(row.id),
+    input_node_ids: JSON.parse(inputsRaw) as string[],
+    task_description: String(row.task_description),
+    definition_of_done: String(row.definition_of_done),
+    work_agent: String(row.work_agent),
+    validator_agent: String(row.validator_agent),
+    work_model: row.work_model == null ? null : String(row.work_model),
+    validator_model: row.validator_model == null ? null : String(row.validator_model),
+    state: String(row.state) as NodeState,
+    remediates: row.remediates == null ? null : String(row.remediates),
+    remediated_by: row.remediated_by == null ? null : String(row.remediated_by),
+    rework_depth: Number(row.rework_depth),
+    max_rework_depth: Number(row.max_rework_depth),
+    worktree_path: row.worktree_path == null ? null : String(row.worktree_path),
+    branch_name: row.branch_name == null ? null : String(row.branch_name),
+    start_sha: row.start_sha == null ? null : String(row.start_sha),
+    commit_sha: row.commit_sha == null ? null : String(row.commit_sha),
+    handoff_path: row.handoff_path == null ? null : String(row.handoff_path),
+    verdict_path: row.verdict_path == null ? null : String(row.verdict_path),
+    active_session_id: row.active_session_id == null ? null : String(row.active_session_id),
+    respawns: Number(row.respawns),
+    failure_phase: row.failure_phase == null ? null : (String(row.failure_phase) as FailurePhase),
+    failure_class: row.failure_class == null ? null : (String(row.failure_class) as FailureClass),
+    failure_reason: row.failure_reason == null ? null : String(row.failure_reason),
+    started_at: row.started_at == null ? null : String(row.started_at),
+    completed_at: row.completed_at == null ? null : String(row.completed_at),
+    input_tokens: Number(row.input_tokens),
+    output_tokens: Number(row.output_tokens),
+    estimated_cost: Number(row.estimated_cost),
+  };
+}
+
+function hydrateSession(row: Record<string, unknown>): SessionRecord {
+  return {
+    id: String(row.id),
+    node_id: String(row.node_id),
+    role: String(row.role) as SessionRole,
+    model: row.model == null ? null : String(row.model),
+    session_file: row.session_file == null ? null : String(row.session_file),
+    started_at: String(row.started_at),
+    ended_at: row.ended_at == null ? null : String(row.ended_at),
+    outcome: row.outcome == null ? null : String(row.outcome),
+    input_tokens: Number(row.input_tokens),
+    output_tokens: Number(row.output_tokens),
+    cost: Number(row.cost),
+  };
+}
+
+function hydrateMeta(row: Record<string, unknown>): MetaRecord {
+  return {
+    id: String(row.id),
+    goal: String(row.goal),
+    status: String(row.status) as GraphStatus,
+    base_branch: row.base_branch == null ? null : String(row.base_branch),
+    base_sha: row.base_sha == null ? null : String(row.base_sha),
+    result_sha: row.result_sha == null ? null : String(row.result_sha),
+    max_parallel: Number(row.max_parallel),
+    max_rework_depth: Number(row.max_rework_depth),
+    node_timeout_min: Number(row.node_timeout_min),
+    worktree_setup: row.worktree_setup == null ? null : String(row.worktree_setup),
+    harness_pid: row.harness_pid == null ? null : Number(row.harness_pid),
+    created_at: String(row.created_at),
+    approved_at: row.approved_at == null ? null : String(row.approved_at),
+    completed_at: row.completed_at == null ? null : String(row.completed_at),
+  };
+}
+
+function encodeNodePatch(patch: NodePatch): { sets: string[]; values: SQLInputValue[] } {
+  const sets: string[] = [];
+  const values: SQLInputValue[] = [];
+  for (const [key, val] of Object.entries(patch)) {
+    if (val === undefined) continue;
+    if (!NODE_PATCH_COLUMNS.has(key)) throw new Error("unknown node column: " + key);
+    sets.push(key + " = ?");
+    if (key === "input_node_ids") {
+      values.push(JSON.stringify(val));
+    } else {
+      values.push(val as SQLInputValue);
+    }
+  }
+  return { sets, values };
+}
+
+export function open(graphDir: string): Store {
+  const dbPath = join(graphDir, "graph.db");
+  const jsonPath = join(graphDir, "graph.json");
+  const db = new DatabaseSync(dbPath);
+  db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;");
+  return {
+    db,
+    graphDir,
+    dbPath,
+    jsonPath,
+    close() {
+      db.close();
+    },
+  };
+}
+
+export interface InitOptions {
+  id: string;
+  goal: string;
+  maxParallel?: number;
+  maxReworkDepth?: number;
+  nodeTimeoutMin?: number;
+  worktreeSetup?: string | null;
+  now?: string;
+}
+
+export function init(graphDir: string, opts: InitOptions): Store {
+  mkdirSync(graphDir, { recursive: true });
+  const store = open(graphDir);
+  inTransaction(store.db, () => {
+    store.db.exec(SCHEMA_SQL);
+    const existing = store.db.prepare("SELECT id FROM meta LIMIT 1").get();
+    if (!existing) {
+      store.db
+        .prepare(
+          `INSERT INTO meta (id, goal, status, max_parallel, max_rework_depth, node_timeout_min, worktree_setup, created_at)
+           VALUES (?, ?, 'PLANNING', ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          opts.id,
+          opts.goal,
+          opts.maxParallel ?? 4,
+          opts.maxReworkDepth ?? 2,
+          opts.nodeTimeoutMin ?? 90,
+          opts.worktreeSetup ?? null,
+          opts.now ?? new Date().toISOString(),
+        );
+    }
+  });
+  exportSnapshot(store);
+  return store;
+}
+
+export function load(store: Store): GraphSnapshot {
+  const metaRow = store.db.prepare("SELECT * FROM meta LIMIT 1").get() as Record<string, unknown> | undefined;
+  if (!metaRow) throw new Error("graph database has no meta row");
+  const meta = hydrateMeta(metaRow);
+  const nodeRows = store.db.prepare("SELECT * FROM nodes ORDER BY rowid ASC").all() as Record<string, unknown>[];
+  const sessionRows = store.db.prepare("SELECT * FROM sessions ORDER BY started_at ASC, rowid ASC").all() as Record<string, unknown>[];
+  const sessionsByNode = new Map<string, SessionRecord[]>();
+  for (const row of sessionRows) {
+    const s = hydrateSession(row);
+    let list = sessionsByNode.get(s.node_id);
+    if (!list) {
+      list = [];
+      sessionsByNode.set(s.node_id, list);
+    }
+    list.push(s);
+  }
+  const nodes: NodeWithSessions[] = nodeRows.map((r) => {
+    const n = hydrateNode(r);
+    return { ...n, sessions: sessionsByNode.get(n.id) ?? [] };
+  });
+  return { meta, nodes };
+}
+
+export function loadNode(store: Store, id: string): NodeWithSessions | undefined {
+  const row = store.db.prepare("SELECT * FROM nodes WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+  if (!row) return undefined;
+  const sessionRows = store.db
+    .prepare("SELECT * FROM sessions WHERE node_id = ? ORDER BY started_at ASC, rowid ASC")
+    .all(id) as Record<string, unknown>[];
+  return {
+    ...hydrateNode(row),
+    sessions: sessionRows.map(hydrateSession),
+  };
+}
+
+export function exportSnapshot(store: Store): GraphSnapshot {
+  const snap = load(store);
+  const tmp = store.jsonPath + ".tmp-" + process.pid + "-" + Math.random().toString(36).slice(2, 8);
+  writeFileSync(tmp, JSON.stringify(snap, null, 2) + "\n", "utf8");
+  renameSync(tmp, store.jsonPath);
+  return snap;
+}
+
+export function patchMeta(store: Store, patch: MetaPatch): void {
+  const sets: string[] = [];
+  const values: SQLInputValue[] = [];
+  for (const [key, val] of Object.entries(patch)) {
+    if (val === undefined) continue;
+    if (!META_PATCH_COLUMNS.has(key)) throw new Error("unknown meta column: " + key);
+    sets.push(key + " = ?");
+    values.push(val as SQLInputValue);
+  }
+  if (sets.length === 0) return;
+  inTransaction(store.db, () => {
+    store.db.prepare("UPDATE meta SET " + sets.join(", ")).run(...values);
+  });
+  exportSnapshot(store);
+}
+
+export function applyGraph(store: Store, spec: GraphDraft): void {
+  const changed = inTransaction(store.db, () => {
+    const metaRow = store.db.prepare("SELECT * FROM meta LIMIT 1").get() as Record<string, unknown> | undefined;
+    if (!metaRow) throw new Error("graph database has no meta row");
+    const meta = hydrateMeta(metaRow);
+    if (meta.status !== "PLANNING") {
+      throw new Error("apply is only allowed in PLANNING status (current status: " + meta.status + ")");
+    }
+    const maxParallel = spec.settings?.max_parallel ?? meta.max_parallel;
+    const maxReworkDepth = spec.settings?.max_rework_depth ?? meta.max_rework_depth;
+    const nodeTimeoutMin = spec.settings?.node_timeout_min ?? meta.node_timeout_min;
+    const worktreeSetup =
+      spec.settings && "worktree_setup" in spec.settings
+        ? (spec.settings.worktree_setup ?? null)
+        : meta.worktree_setup;
+
+    const normalized = spec.nodes.map((n) => ({
+      id: n.id,
+      input_node_ids: [...(n.input_node_ids ?? [])],
+      task_description: n.task_description,
+      definition_of_done: n.definition_of_done,
+      work_agent: n.work_agent ?? "builder",
+      validator_agent: n.validator_agent ?? "validator",
+      work_model: n.work_model ?? null,
+      validator_model: n.validator_model ?? null,
+      max_rework_depth: n.max_rework_depth ?? maxReworkDepth,
+    }));
+
+    const existingRows = store.db.prepare("SELECT * FROM nodes ORDER BY rowid ASC").all() as Record<string, unknown>[];
+    const existing = existingRows.map(hydrateNode);
+    const settingsSame =
+      maxParallel === meta.max_parallel &&
+      maxReworkDepth === meta.max_rework_depth &&
+      nodeTimeoutMin === meta.node_timeout_min &&
+      worktreeSetup === meta.worktree_setup;
+    const nodesSame =
+      existing.length === normalized.length &&
+      existing.every((e, i) => {
+        const n = normalized[i];
+        return (
+          e.id === n.id &&
+          e.state === "WAITING" &&
+          JSON.stringify(e.input_node_ids) === JSON.stringify(n.input_node_ids) &&
+          e.task_description === n.task_description &&
+          e.definition_of_done === n.definition_of_done &&
+          e.work_agent === n.work_agent &&
+          e.validator_agent === n.validator_agent &&
+          e.work_model === n.work_model &&
+          e.validator_model === n.validator_model &&
+          e.max_rework_depth === n.max_rework_depth
+        );
+      });
+    if (settingsSame && nodesSame) return false;
+
+    store.db
+      .prepare(
+        `UPDATE meta SET max_parallel = ?, max_rework_depth = ?, node_timeout_min = ?, worktree_setup = ?`,
+      )
+      .run(maxParallel, maxReworkDepth, nodeTimeoutMin, worktreeSetup);
+
+    store.db.prepare("DELETE FROM sessions").run();
+    store.db.prepare("DELETE FROM nodes").run();
+    const insert = store.db.prepare(
+      `INSERT INTO nodes (
+        id, input_node_ids, task_description, definition_of_done,
+        work_agent, validator_agent, work_model, validator_model, max_rework_depth
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const n of normalized) {
+      insert.run(
+        n.id,
+        JSON.stringify(n.input_node_ids),
+        n.task_description,
+        n.definition_of_done,
+        n.work_agent,
+        n.validator_agent,
+        n.work_model,
+        n.validator_model,
+        n.max_rework_depth,
+      );
+    }
+    return true;
+  });
+  if (changed) exportSnapshot(store);
+}
+
+export function transition(
+  store: Store,
+  id: string,
+  from: NodeState,
+  to: NodeState,
+  patch: NodePatch = {},
+): void {
+  if (!ALLOWED_TRANSITIONS[from]?.includes(to)) {
+    throw new Error("invalid transition " + from + " -> " + to + " for node \"" + id + "\"");
+  }
+  const changed = inTransaction(store.db, () => {
+    const { sets, values } = encodeNodePatch(patch);
+    const sql = "UPDATE nodes SET state = ?" + (sets.length ? ", " + sets.join(", ") : "") + " WHERE id = ? AND state = ?";
+    const result = store.db.prepare(sql).run(to, ...values, id, from);
+    if (result.changes === 0) {
+      const row = store.db.prepare("SELECT state FROM nodes WHERE id = ?").get(id) as { state: string } | undefined;
+      if (!row) throw new Error("node \"" + id + "\" not found");
+      if (row.state === to) return false; // idempotent
+      throw new Error(
+        "cannot transition node \"" + id + "\" from " + from + " to " + to + ": current state is " + row.state,
+      );
+    }
+    return true;
+  });
+  if (changed) exportSnapshot(store);
+}
+
+export function patchNode(
+  store: Store,
+  id: string,
+  patch: NodePatch,
+  opts?: { requireState?: NodeState },
+): void {
+  const { sets, values } = encodeNodePatch(patch);
+  if (sets.length === 0) return;
+  inTransaction(store.db, () => {
+    const row = store.db.prepare("SELECT state FROM nodes WHERE id = ?").get(id) as { state: string } | undefined;
+    if (!row) throw new Error("node \"" + id + "\" not found");
+    if (opts?.requireState && row.state !== opts.requireState) {
+      throw new Error(
+        "node \"" + id + "\" must be in state " + opts.requireState + " (current state: " + row.state + ")",
+      );
+    }
+    store.db.prepare("UPDATE nodes SET " + sets.join(", ") + " WHERE id = ?").run(...values, id);
+  });
+  exportSnapshot(store);
+}
+
+export function remediate(
+  store: Store,
+  failedId: string,
+  spec: RemediationSpec,
+  opts?: { human?: boolean; failureClass?: FailureClass },
+): NodeRecord {
+  const human = opts?.human ?? false;
+  const failureClass = opts?.failureClass ?? "implementation";
+  const result = inTransaction(store.db, () => {
+    const failedRow = store.db.prepare("SELECT * FROM nodes WHERE id = ?").get(failedId) as Record<string, unknown> | undefined;
+    if (!failedRow) throw new Error("node \"" + failedId + "\" not found");
+    const failed = hydrateNode(failedRow);
+
+    const workAgent = spec.work_agent ?? failed.work_agent;
+    const validatorAgent = spec.validator_agent ?? failed.validator_agent;
+    const workModel = spec.work_model !== undefined ? spec.work_model : failed.work_model;
+    const validatorModel = spec.validator_model !== undefined ? spec.validator_model : failed.validator_model;
+
+    if (failed.remediated_by !== null) {
+      if (failed.remediated_by === spec.id) {
+        const existingRow = store.db.prepare("SELECT * FROM nodes WHERE id = ?").get(spec.id) as Record<string, unknown> | undefined;
+        if (existingRow) {
+          const existing = hydrateNode(existingRow);
+          if (
+            existing.remediates === failedId &&
+            existing.task_description === spec.task_description &&
+            existing.definition_of_done === spec.definition_of_done &&
+            existing.work_agent === workAgent &&
+            existing.validator_agent === validatorAgent &&
+            existing.work_model === workModel &&
+            existing.validator_model === validatorModel
+          ) {
+            return { node: existing, changed: false };
+          }
+        }
+      }
+      throw new Error("node \"" + failedId + "\" is already remediated by \"" + failed.remediated_by + "\"");
+    }
+
+    if (human) {
+      if (failed.state !== "FAILED" && failed.state !== "NEEDS_HUMAN") {
+        throw new Error(
+          "remediate --human requires node \"" + failedId + "\" to be FAILED or NEEDS_HUMAN (current: " + failed.state + ")",
+        );
+      }
+    } else if (failed.state !== "FAILED") {
+      throw new Error(
+        "remediate requires node \"" + failedId + "\" to be FAILED (current: " + failed.state + ")",
+      );
+    }
+
+    if (!human && failed.rework_depth >= failed.max_rework_depth) {
+      throw new Error(
+        "rework depth limit (" + failed.rework_depth + "/" + failed.max_rework_depth +
+          ") reached for node \"" + failedId + "\"; use escalate instead",
+      );
+    }
+
+    const collision = store.db.prepare("SELECT id FROM nodes WHERE id = ?").get(spec.id);
+    if (collision) {
+      throw new Error("node id \"" + spec.id + "\" already exists");
+    }
+
+    const newDepth = human ? 0 : failed.rework_depth + 1;
+    store.db
+      .prepare(
+        `INSERT INTO nodes (
+          id, input_node_ids, task_description, definition_of_done,
+          work_agent, validator_agent, work_model, validator_model,
+          state, remediates, rework_depth, max_rework_depth
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'WAITING', ?, ?, ?)`,
+      )
+      .run(
+        spec.id,
+        JSON.stringify(failed.input_node_ids),
+        spec.task_description,
+        spec.definition_of_done,
+        workAgent,
+        validatorAgent,
+        workModel,
+        validatorModel,
+        failedId,
+        newDepth,
+        failed.max_rework_depth,
+      );
+
+    store.db
+      .prepare("UPDATE nodes SET remediated_by = ?, failure_class = ? WHERE id = ?")
+      .run(spec.id, failureClass, failedId);
+
+    const allRows = store.db.prepare("SELECT id, input_node_ids FROM nodes WHERE id != ?").all(spec.id) as Array<{
+      id: string;
+      input_node_ids: string;
+    }>;
+    const updateInputs = store.db.prepare("UPDATE nodes SET input_node_ids = ? WHERE id = ?");
+    for (const row of allRows) {
+      const inputs = JSON.parse(row.input_node_ids) as string[];
+      if (inputs.includes(failedId)) {
+        const rewired = inputs.map((x) => (x === failedId ? spec.id : x));
+        updateInputs.run(JSON.stringify(rewired), row.id);
+      }
+    }
+
+    const inserted = store.db.prepare("SELECT * FROM nodes WHERE id = ?").get(spec.id) as Record<string, unknown>;
+    return { node: hydrateNode(inserted), changed: true };
+  });
+  if (result.changed) exportSnapshot(store);
+  return result.node;
+}
+
+export function escalate(
+  store: Store,
+  id: string,
+  opts: { failureClass: FailureClass; reason: string },
+): void {
+  transition(store, id, "FAILED", "NEEDS_HUMAN", {
+    failure_class: opts.failureClass,
+    failure_reason: opts.reason,
+  });
+}
+
+export function insertSession(store: Store, session: NewSessionRecord): void {
+  inTransaction(store.db, () => {
+    store.db
+      .prepare(
+        `INSERT INTO sessions (id, node_id, role, model, session_file, started_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        session.id,
+        session.node_id,
+        session.role,
+        session.model ?? null,
+        session.session_file ?? null,
+        session.started_at,
+      );
+  });
+  exportSnapshot(store);
+}
+
+export function closeSession(store: Store, id: string, patch: CloseSessionPatch): void {
+  inTransaction(store.db, () => {
+    const existing = store.db.prepare("SELECT node_id FROM sessions WHERE id = ?").get(id) as
+      | { node_id: string }
+      | undefined;
+    if (!existing) throw new Error("session \"" + id + "\" not found");
+    const sets = ["ended_at = ?", "outcome = ?"];
+    const values: SQLInputValue[] = [patch.ended_at, patch.outcome];
+    if (patch.input_tokens !== undefined) {
+      sets.push("input_tokens = ?");
+      values.push(patch.input_tokens);
+    }
+    if (patch.output_tokens !== undefined) {
+      sets.push("output_tokens = ?");
+      values.push(patch.output_tokens);
+    }
+    if (patch.cost !== undefined) {
+      sets.push("cost = ?");
+      values.push(patch.cost);
+    }
+    if (patch.session_file !== undefined) {
+      sets.push("session_file = ?");
+      values.push(patch.session_file);
+    }
+    if (patch.model !== undefined) {
+      sets.push("model = ?");
+      values.push(patch.model);
+    }
+    store.db.prepare("UPDATE sessions SET " + sets.join(", ") + " WHERE id = ?").run(...values, id);
+
+    const totals = store.db
+      .prepare(
+        `SELECT
+          COALESCE(SUM(input_tokens), 0) AS input_tokens,
+          COALESCE(SUM(output_tokens), 0) AS output_tokens,
+          COALESCE(SUM(cost), 0) AS cost
+         FROM sessions WHERE node_id = ?`,
+      )
+      .get(existing.node_id) as { input_tokens: number; output_tokens: number; cost: number };
+
+    store.db
+      .prepare("UPDATE nodes SET input_tokens = ?, output_tokens = ?, estimated_cost = ? WHERE id = ?")
+      .run(totals.input_tokens, totals.output_tokens, totals.cost, existing.node_id);
+  });
+  exportSnapshot(store);
+}

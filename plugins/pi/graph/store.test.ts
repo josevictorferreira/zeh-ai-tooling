@@ -1,0 +1,316 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  ALLOWED_TRANSITIONS,
+  applyGraph,
+  closeSession,
+  escalate,
+  exportSnapshot,
+  init,
+  insertSession,
+  load,
+  open,
+  patchMeta,
+  patchNode,
+  remediate,
+  transition,
+  type NodeState,
+} from "./store.ts";
+
+function withTempDir(fn: (dir: string) => void): void {
+  const dir = mkdtempSync(join(tmpdir(), "pi-graph-store-"));
+  try {
+    fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const ALL_STATES: NodeState[] = ["WAITING", "WORKING", "VALIDATING", "DONE", "FAILED", "NEEDS_HUMAN"];
+
+test("init creates the schema in WAL mode and writes initial graph.json", () => {
+  withTempDir((dir) => {
+    const store = init(dir, { id: "0001-demo", goal: "Build demo" });
+    try {
+      const row = store.db.prepare("PRAGMA journal_mode").get() as { journal_mode: string };
+      assert.equal(row.journal_mode.toLowerCase(), "wal");
+      const snap = load(store);
+      assert.equal(snap.meta.id, "0001-demo");
+      assert.equal(snap.meta.goal, "Build demo");
+      assert.equal(snap.meta.status, "PLANNING");
+      assert.equal(snap.meta.max_parallel, 4);
+      assert.equal(snap.meta.max_rework_depth, 2);
+      assert.equal(snap.meta.node_timeout_min, 90);
+      assert.deepEqual(snap.nodes, []);
+      const onDisk = JSON.parse(readFileSync(join(dir, "graph.json"), "utf8"));
+      assert.deepEqual(onDisk, snap);
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test("every allowed transition succeeds and every disallowed pair throws", () => {
+  withTempDir((dir) => {
+    const store = init(dir, { id: "0001-trans", goal: "Test transitions" });
+    try {
+      applyGraph(store, {
+        nodes: [
+          { id: "n1", task_description: "t", definition_of_done: "d" },
+        ],
+      });
+
+      // Test every disallowed pair before touching DB
+      for (const from of ALL_STATES) {
+        for (const to of ALL_STATES) {
+          if (ALLOWED_TRANSITIONS[from].includes(to)) continue;
+          assert.throws(
+            () => transition(store, "n1", from, to),
+            /invalid transition/,
+            `expected ${from} -> ${to} to be rejected`,
+          );
+        }
+      }
+
+      // Walk all allowed paths
+      // Path 1: WAITING -> WORKING -> VALIDATING -> DONE
+      transition(store, "n1", "WAITING", "WORKING", { started_at: "2026-12-02T00:00:00Z" });
+      assert.equal(load(store).nodes[0].state, "WORKING");
+      transition(store, "n1", "WORKING", "VALIDATING", { commit_sha: "abc123" });
+      assert.equal(load(store).nodes[0].state, "VALIDATING");
+      transition(store, "n1", "VALIDATING", "DONE", { completed_at: "2026-12-02T00:10:00Z" });
+      assert.equal(load(store).nodes[0].state, "DONE");
+
+      // Path 2: WAITING -> WORKING -> FAILED -> NEEDS_HUMAN
+      applyGraph(store, {
+        nodes: [
+          { id: "n2", task_description: "t", definition_of_done: "d" },
+          { id: "n3", task_description: "t", definition_of_done: "d" },
+        ],
+      });
+      transition(store, "n2", "WAITING", "WORKING");
+      transition(store, "n2", "WORKING", "FAILED", { failure_phase: "work", failure_reason: "no commit" });
+      assert.equal(load(store).nodes.find((n) => n.id === "n2")?.state, "FAILED");
+      transition(store, "n2", "FAILED", "NEEDS_HUMAN", { failure_class: "spec", failure_reason: "impossible" });
+      assert.equal(load(store).nodes.find((n) => n.id === "n2")?.state, "NEEDS_HUMAN");
+
+      // Path 3: WAITING -> WORKING -> VALIDATING -> FAILED
+      transition(store, "n3", "WAITING", "WORKING");
+      transition(store, "n3", "WORKING", "VALIDATING");
+      transition(store, "n3", "VALIDATING", "FAILED", { failure_phase: "validation" });
+      assert.equal(load(store).nodes.find((n) => n.id === "n3")?.state, "FAILED");
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test("repeating a transition is a no-op and wrong current state throws", () => {
+  withTempDir((dir) => {
+    const store = init(dir, { id: "0001-idem", goal: "Idempotent transitions" });
+    try {
+      applyGraph(store, {
+        nodes: [{ id: "n1", task_description: "t", definition_of_done: "d" }],
+      });
+      transition(store, "n1", "WAITING", "WORKING", { start_sha: "sha1" });
+      // Repeating WAITING -> WORKING when already WORKING is a no-op
+      transition(store, "n1", "WAITING", "WORKING", { start_sha: "sha2" });
+      assert.equal(load(store).nodes[0].state, "WORKING");
+      assert.equal(load(store).nodes[0].start_sha, "sha1");
+
+      // Wrong current state: VALIDATING -> DONE when currently WORKING must throw naming both states
+      assert.throws(
+        () => transition(store, "n1", "VALIDATING", "DONE"),
+        /VALIDATING.*WORKING|WORKING.*VALIDATING/,
+      );
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test("exportSnapshot matches the DB after each mutation", () => {
+  withTempDir((dir) => {
+    const store = init(dir, { id: "0001-snap", goal: "Snapshot sync" });
+    const assertDiskMatches = () => {
+      const fromDisk = JSON.parse(readFileSync(join(dir, "graph.json"), "utf8"));
+      assert.deepEqual(fromDisk, load(store));
+    };
+    try {
+      applyGraph(store, {
+        settings: { max_parallel: 2, max_rework_depth: 1 },
+        nodes: [{ id: "n1", task_description: "build", definition_of_done: "tests pass" }],
+      });
+      assertDiskMatches();
+
+      patchMeta(store, { status: "RUNNING", base_branch: "main", base_sha: "deadbeef" });
+      assertDiskMatches();
+
+      transition(store, "n1", "WAITING", "WORKING");
+      assertDiskMatches();
+
+      insertSession(store, {
+        id: "sess-1",
+        node_id: "n1",
+        role: "work",
+        model: "velox/glm-5-4",
+        started_at: "2026-12-02T00:00:00Z",
+      });
+      assertDiskMatches();
+
+      closeSession(store, "sess-1", {
+        ended_at: "2026-12-02T00:05:00Z",
+        outcome: "ok",
+        input_tokens: 1000,
+        output_tokens: 250,
+        cost: 0.015,
+      });
+      assertDiskMatches();
+      const n1 = load(store).nodes[0];
+      assert.equal(n1.input_tokens, 1000);
+      assert.equal(n1.output_tokens, 250);
+      assert.equal(n1.estimated_cost, 0.015);
+      assert.equal(n1.sessions.length, 1);
+
+      exportSnapshot(store);
+      assertDiskMatches();
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test("two connections writing alternately lose nothing", () => {
+  withTempDir((dir) => {
+    const s1 = init(dir, { id: "0001-conc", goal: "Concurrency" });
+    const s2 = open(dir);
+    try {
+      applyGraph(s1, {
+        nodes: [
+          { id: "a", task_description: "ta", definition_of_done: "da" },
+          { id: "b", task_description: "tb", definition_of_done: "db" },
+        ],
+      });
+      transition(s1, "a", "WAITING", "WORKING");
+      transition(s2, "b", "WAITING", "WORKING");
+      patchNode(s1, "a", { respawns: 1 });
+      patchNode(s2, "b", { respawns: 2 });
+      transition(s1, "a", "WORKING", "VALIDATING");
+      transition(s2, "b", "WORKING", "VALIDATING");
+      transition(s1, "a", "VALIDATING", "DONE");
+      transition(s2, "b", "VALIDATING", "DONE");
+
+      const snap = load(s1);
+      const a = snap.nodes.find((n) => n.id === "a")!;
+      const b = snap.nodes.find((n) => n.id === "b")!;
+      assert.equal(a.state, "DONE");
+      assert.equal(a.respawns, 1);
+      assert.equal(b.state, "DONE");
+      assert.equal(b.respawns, 2);
+      assert.deepEqual(JSON.parse(readFileSync(join(dir, "graph.json"), "utf8")), snap);
+    } finally {
+      s1.close();
+      s2.close();
+    }
+  });
+});
+
+test("remediate rewires downstream inputs, copies inputs, increments depth, enforces limit, is idempotent, and resets depth with human", () => {
+  withTempDir((dir) => {
+    const store = init(dir, { id: "0001-rem", goal: "Remediation", maxReworkDepth: 1 });
+    try {
+      applyGraph(store, {
+        nodes: [
+          { id: "n0", task_description: "base", definition_of_done: "done" },
+          { id: "n1", input_node_ids: ["n0"], task_description: "build", definition_of_done: "works", work_agent: "builder", validator_agent: "web-qa" },
+          { id: "n2", input_node_ids: ["n1"], task_description: "down1", definition_of_done: "done" },
+          { id: "n3", input_node_ids: ["n0", "n1"], task_description: "down2", definition_of_done: "done" },
+        ],
+      });
+      patchMeta(store, { status: "RUNNING" });
+      transition(store, "n0", "WAITING", "WORKING");
+      transition(store, "n0", "WORKING", "VALIDATING");
+      transition(store, "n0", "VALIDATING", "DONE");
+      transition(store, "n1", "WAITING", "WORKING");
+      transition(store, "n1", "WORKING", "FAILED", { failure_phase: "work", failure_reason: "missed" });
+
+      const r1 = remediate(store, "n1", {
+        id: "n1-fix1",
+        task_description: "build again",
+        definition_of_done: "works properly",
+      });
+      assert.equal(r1.id, "n1-fix1");
+      assert.deepEqual(r1.input_node_ids, ["n0"]);
+      assert.equal(r1.remediates, "n1");
+      assert.equal(r1.rework_depth, 1);
+      assert.equal(r1.max_rework_depth, 1);
+      assert.equal(r1.validator_agent, "web-qa");
+
+      const snap1 = load(store);
+      assert.equal(snap1.nodes.find((n) => n.id === "n1")?.remediated_by, "n1-fix1");
+      assert.deepEqual(snap1.nodes.find((n) => n.id === "n2")?.input_node_ids, ["n1-fix1"]);
+      assert.deepEqual(snap1.nodes.find((n) => n.id === "n3")?.input_node_ids, ["n0", "n1-fix1"]);
+
+      // Repeating same remediate is a no-op
+      const r1Again = remediate(store, "n1", {
+        id: "n1-fix1",
+        task_description: "build again",
+        definition_of_done: "works properly",
+      });
+      assert.equal(r1Again.id, "n1-fix1");
+      assert.equal(load(store).nodes.length, 5);
+
+      // Fail n1-fix1: now at rework_depth 1 == max_rework_depth 1 -> refused without --human
+      transition(store, "n1-fix1", "WAITING", "WORKING");
+      transition(store, "n1-fix1", "WORKING", "FAILED", { failure_phase: "validation" });
+      assert.throws(
+        () => remediate(store, "n1-fix1", { id: "n1-fix2", task_description: "try 2", definition_of_done: "d" }),
+        /escalate/i,
+      );
+
+      // Escalate to NEEDS_HUMAN
+      escalate(store, "n1-fix1", { failureClass: "implementation", reason: "depth limit hit" });
+      assert.equal(load(store).nodes.find((n) => n.id === "n1-fix1")?.state, "NEEDS_HUMAN");
+
+      // Remediate with human: true works on NEEDS_HUMAN and resets rework_depth to 0
+      const r2 = remediate(
+        store,
+        "n1-fix1",
+        { id: "n1-fix2", task_description: "human guided fix", definition_of_done: "passes" },
+        { human: true },
+      );
+      assert.equal(r2.rework_depth, 0);
+      assert.equal(r2.remediates, "n1-fix1");
+      assert.deepEqual(r2.input_node_ids, ["n0"]);
+      const snap2 = load(store);
+      assert.deepEqual(snap2.nodes.find((n) => n.id === "n2")?.input_node_ids, ["n1-fix2"]);
+      assert.deepEqual(snap2.nodes.find((n) => n.id === "n3")?.input_node_ids, ["n0", "n1-fix2"]);
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test("applyGraph is rejected outside PLANNING and is idempotent in PLANNING", () => {
+  withTempDir((dir) => {
+    const store = init(dir, { id: "0001-apply", goal: "Apply" });
+    try {
+      const draft = {
+        settings: { max_parallel: 3, worktree_setup: "bun install" },
+        nodes: [{ id: "a", task_description: "ta", definition_of_done: "da" }],
+      };
+      applyGraph(store, draft);
+      const before = load(store);
+      applyGraph(store, draft);
+      assert.deepEqual(load(store), before);
+
+      patchMeta(store, { status: "RUNNING" });
+      assert.throws(() => applyGraph(store, draft), /PLANNING/);
+    } finally {
+      store.close();
+    }
+  });
+});
