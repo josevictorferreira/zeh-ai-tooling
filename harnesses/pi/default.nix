@@ -257,7 +257,8 @@ let
               if [ ! -f "$SETTINGS_FILE" ]; then
                 echo '{}' > "$SETTINGS_FILE"
               fi
-              ${lib.getExe pkgs.jq} -s '.[0] * .[1]' "$SETTINGS_FILE" "$TARGET_PATH/settings.json" > "$SETTINGS_FILE.tmp" 2>/dev/null || cp "$TARGET_PATH/settings.json" "$SETTINGS_FILE.tmp"
+              # settings.json is preserved, so read the generated copy from the store.
+              ${lib.getExe pkgs.jq} -s '.[0] * .[1]' "$SETTINGS_FILE" "${piAgentDir}/settings.json" > "$SETTINGS_FILE.tmp" 2>/dev/null || cp "${piAgentDir}/settings.json" "$SETTINGS_FILE.tmp"
               mv -f "$SETTINGS_FILE.tmp" "$SETTINGS_FILE"
 
               # Activation runs as root and copies from the read-only nix store;
