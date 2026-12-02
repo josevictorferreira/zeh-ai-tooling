@@ -114,14 +114,27 @@ export function renderAscii(snap: GraphSnapshot): string {
     if (group.length === 0) continue;
     lines.push("Layer " + layer + ":");
     for (const n of group) {
+      const workSpec = n.work_model ? n.work_agent + ":" + n.work_model : n.work_agent;
+      const valSpec = n.validator_model ? n.validator_agent + ":" + n.validator_model : n.validator_agent;
       const parts: string[] = [
         "  " + BADGE[n.state] + " " + n.id,
-        "(" + n.work_agent + "/" + n.validator_agent + ")",
+        "(" + workSpec + "/" + valSpec + ")",
       ];
       if (n.input_node_ids.length > 0) parts.push("<- " + n.input_node_ids.join(", "));
       if (n.remediates) parts.push("[remediates " + n.remediates + ", depth " + n.rework_depth + "/" + n.max_rework_depth + "]");
       if (n.remediated_by) parts.push("(remediated by " + n.remediated_by + ")");
       if (n.commit_sha) parts.push("@" + n.commit_sha.slice(0, 7));
+      if (n.started_at) {
+        const endMs = n.completed_at ? Date.parse(n.completed_at) : Date.now();
+        const durSec = Math.max(0, Math.round((endMs - Date.parse(n.started_at)) / 1000));
+        parts.push(durSec >= 60 ? Math.floor(durSec / 60) + "m" + (durSec % 60) + "s" : durSec + "s");
+      }
+      if (n.input_tokens > 0 || n.output_tokens > 0) {
+        parts.push(n.input_tokens + "in/" + n.output_tokens + "out");
+      }
+      if (n.estimated_cost > 0) {
+        parts.push(fmtCost(n.estimated_cost));
+      }
       lines.push(parts.join(" "));
       if ((n.state === "FAILED" || n.state === "NEEDS_HUMAN") && !n.remediated_by && n.failure_reason) {
         const tag = [n.failure_phase, n.failure_class].filter(Boolean).join("/");
@@ -145,6 +158,29 @@ export function renderAscii(snap: GraphSnapshot): string {
 
 function mermaidId(id: string): string {
   return "n_" + id.replace(/[^a-zA-Z0-9_]/g, "_");
+}
+
+export function renderMermaid(snap: GraphSnapshot): string {
+  const lines: string[] = ["flowchart TD"];
+  for (const n of snap.nodes) {
+    const label = n.id + "<br/>" + n.state;
+    lines.push("  " + mermaidId(n.id) + "[\"" + label + "\"]:::" + n.state.toLowerCase());
+  }
+  for (const n of snap.nodes) {
+    for (const inp of n.input_node_ids) {
+      lines.push("  " + mermaidId(inp) + " --> " + mermaidId(n.id));
+    }
+    if (n.remediates) {
+      lines.push("  " + mermaidId(n.remediates) + " -.-> " + mermaidId(n.id));
+    }
+  }
+  lines.push("  classDef waiting fill:#eef,stroke:#88a");
+  lines.push("  classDef working fill:#ffe,stroke:#aa4");
+  lines.push("  classDef validating fill:#eef,stroke:#48c");
+  lines.push("  classDef done fill:#efe,stroke:#4a4");
+  lines.push("  classDef failed fill:#fee,stroke:#c44");
+  lines.push("  classDef needs_human fill:#fdd,stroke:#a00,stroke-width:2px");
+  return lines.join("\n") + "\n";
 }
 
 export function renderMarkdown(snap: GraphSnapshot): string {

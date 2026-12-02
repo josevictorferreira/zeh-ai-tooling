@@ -40,10 +40,12 @@ test("rejects empty node list", () => {
   assert.ok(res.errors.some((e) => /at least one node/i.test(e)));
 });
 
-test("rejects duplicate ids, bad ids, empty task or DoD", () => {
+test("rejects duplicate ids, bad ids, reserved result id, >40 char id, empty task or DoD", () => {
   const res = checkDag(
     [
       { id: "Bad_ID", task_description: "  ", definition_of_done: "" },
+      { id: "result", task_description: "a", definition_of_done: "b" },
+      { id: "a".repeat(41), task_description: "a", definition_of_done: "b" },
       { id: "dup", task_description: "a", definition_of_done: "b" },
       { id: "dup", task_description: "c", definition_of_done: "d" },
     ],
@@ -51,6 +53,8 @@ test("rejects duplicate ids, bad ids, empty task or DoD", () => {
   );
   assert.equal(res.ok, false);
   assert.ok(res.errors.some((e) => /Bad_ID/.test(e)));
+  assert.ok(res.errors.some((e) => /result.*reserved/i.test(e)));
+  assert.ok(res.errors.some((e) => /invalid node id.*"a{41}"/.test(e)));
   assert.ok(res.errors.some((e) => /duplicate.*dup/i.test(e)));
   assert.ok(res.errors.some((e) => /task_description/i.test(e)));
   assert.ok(res.errors.some((e) => /definition_of_done/i.test(e)));

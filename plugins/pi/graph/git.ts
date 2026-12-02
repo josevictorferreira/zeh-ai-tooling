@@ -1,9 +1,12 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 
 // Git worktree, deterministic multi-input merge, commit verification, and
-// final fast-forward helpers for a graph run.
+// result branch helpers for a graph run. Never modifies the user's checked-out branch.
+
+const SETUP_TIMEOUT_MS = 10 * 60_000;
 
 export interface WorktreeInfo {
   path: string;
@@ -31,19 +34,34 @@ export interface VerifyCommitResult {
   reason?: string;
 }
 
-export interface FinalMergeResult {
-  fastForwarded: boolean;
+export interface ResultBranchInfo {
   branch: string;
   resultSha: string;
-  reason?: string;
 }
 
-export function worktreePath(repoDir: string, graphId: string, nodeId: string): string {
-  return join(repoDir, ".worktrees", "graph-" + graphId, nodeId);
+export function cwdSlug(cwd: string): string {
+  return resolve(cwd).replace(/[^A-Za-z0-9]/g, "-");
+}
+
+export function defaultAgentDir(): string {
+  return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+}
+
+export function worktreePath(
+  repoDir: string,
+  graphId: string,
+  nodeId: string,
+  agentDir = defaultAgentDir(),
+): string {
+  return join(agentDir, "graph", cwdSlug(repoDir), graphId, nodeId);
 }
 
 export function branchName(graphId: string, nodeId: string): string {
   return "graph/" + graphId + "/" + nodeId;
+}
+
+export function resultBranchName(graphId: string): string {
+  return "graph/" + graphId + "/result";
 }
 
 function runGit(
@@ -95,17 +113,23 @@ export function unmergedFiles(worktreeDir: string): string[] {
   return r.stdout.split("\n").filter(Boolean);
 }
 
+export function isMergeResolved(worktreeDir: string): boolean {
+  return !isMergeInProgress(worktreeDir) && unmergedFiles(worktreeDir).length === 0 && isCleanWorktree(worktreeDir);
+}
+
 export function createWorktree(
   repoDir: string,
   graphId: string,
   nodeId: string,
   baseSha: string,
-  opts?: { setupCmd?: string | null },
+  opts?: { setupCmd?: string | null; agentDir?: string },
 ): WorktreeInfo {
-  const wtPath = worktreePath(repoDir, graphId, nodeId);
+  const wtPath = worktreePath(repoDir, graphId, nodeId, opts?.agentDir);
   const branch = branchName(graphId, nodeId);
   mkdirSync(dirname(wtPath), { recursive: true });
 
+  // Prune any stale worktree admin entries (e.g. directory removed after reboot)
+  runGit(repoDir, ["worktree", "prune"]);
   if (existsSync(wtPath)) {
     removeWorktree(repoDir, wtPath);
   }
@@ -119,6 +143,7 @@ export function createWorktree(
     const setup = spawnSync("sh", ["-c", opts.setupCmd], {
       cwd: wtPath,
       encoding: "utf8",
+      timeout: SETUP_TIMEOUT_MS,
       stdio: ["ignore", "pipe", "pipe"],
     });
     if (setup.status !== 0) {
@@ -136,16 +161,15 @@ export function createWorktree(
 }
 
 /**
- * Merge additional input commits into `worktreeDir` in the given order.
- * On conflict, leaves conflict markers in place (without aborting) so a
- * merge-resolver subagent can resolve and commit, and returns the remaining
- * inputs still to merge afterwards.
+ * Merge additional input commits into `worktreeDir` in the given order using `--no-ff`.
+ * On conflict, leaves conflict markers in place (without aborting) so a merge session
+ * can resolve and commit, and returns the remaining inputs still to merge afterwards.
  */
 export function mergeInputs(worktreeDir: string, inputs: MergeInputRef[]): MergeResult {
   for (let i = 0; i < inputs.length; i++) {
     const inp = inputs[i];
     const msg = "graph: merge input " + inp.id;
-    const res = runGit(worktreeDir, ["merge", "--no-edit", "-m", msg, inp.sha]);
+    const res = runGit(worktreeDir, ["merge", "--no-ff", "--no-edit", "-m", msg, inp.sha]);
     if (!res.ok) {
       const conflicts = unmergedFiles(worktreeDir);
       return {
@@ -179,12 +203,18 @@ export function verifyWorkCommit(worktreeDir: string, startSha: string): VerifyC
   }
   const headSha = headRes.stdout;
   if (headSha === startSha) {
-    return { ok: false, reason: "no new commit was created (HEAD is still at start_sha " + startSha.slice(0, 7) + ")" };
+    return {
+      ok: false,
+      reason: "no new commit was created (HEAD is still at start_sha " + startSha.slice(0, 7) + ")",
+    };
   }
 
   const anc = runGit(worktreeDir, ["merge-base", "--is-ancestor", startSha, headSha]);
   if (!anc.ok) {
-    return { ok: false, reason: "HEAD " + headSha.slice(0, 7) + " is not a descendant of start_sha " + startSha.slice(0, 7) };
+    return {
+      ok: false,
+      reason: "HEAD " + headSha.slice(0, 7) + " is not a descendant of start_sha " + startSha.slice(0, 7),
+    };
   }
 
   return { ok: true, commitSha: headSha };
@@ -196,7 +226,33 @@ export function checkTreeAtCommit(worktreeDir: string, expectedSha: string): { o
   if (headRes.stdout !== expectedSha) {
     return { ok: false, reason: "HEAD moved from " + expectedSha.slice(0, 7) + " to " + headRes.stdout.slice(0, 7) };
   }
+  if (!isCleanWorktree(worktreeDir)) {
+    return { ok: false, reason: "validator left uncommitted changes in worktree" };
+  }
   return { ok: true };
+}
+
+export function resetCleanToCommit(worktreeDir: string, commitSha: string): void {
+  runGit(worktreeDir, ["reset", "--hard", commitSha]);
+  runGit(worktreeDir, ["clean", "-fd"]);
+}
+
+/**
+ * If a failed node left uncommitted changes in its worktree, commit them as
+ * `graph: wip <nodeId> (failed)` so a remediation node starts from a deterministic commit.
+ * Returns the new HEAD SHA if a WIP commit was created, else null.
+ */
+export function wipCommitIfDirty(worktreeDir: string, nodeId: string): string | null {
+  if (!existsSync(worktreeDir)) return null;
+  if (isMergeInProgress(worktreeDir)) {
+    runGit(worktreeDir, ["merge", "--abort"]);
+  }
+  if (isCleanWorktree(worktreeDir)) return null;
+  const add = runGit(worktreeDir, ["add", "-A"]);
+  if (!add.ok) return null;
+  const commit = runGit(worktreeDir, ["commit", "--no-verify", "-m", "graph: wip " + nodeId + " (failed)"]);
+  if (!commit.ok) return null;
+  return revParse(worktreeDir, "HEAD");
 }
 
 export function removeWorktree(
@@ -212,7 +268,6 @@ export function removeWorktree(
   if (opts?.deleteBranch) {
     runGit(repoDir, ["branch", "-D", opts.deleteBranch]);
   }
-  // Remove empty graph worktree container dir if nothing left inside
   const parent = dirname(wtPath);
   try {
     if (existsSync(parent) && readdirSync(parent).length === 0) {
@@ -223,61 +278,15 @@ export function removeWorktree(
   }
 }
 
-export function ffMergeResult(
+export function setResultBranch(
   repoDir: string,
   graphId: string,
-  baseBranch: string,
-  baseSha: string,
   resultSha: string,
-): FinalMergeResult {
-  const fallbackBranch = "graph/" + graphId + "/result";
-
-  const branchShaRes = runGit(repoDir, ["rev-parse", "refs/heads/" + baseBranch]);
-  const currentBranchSha = branchShaRes.ok ? branchShaRes.stdout : "";
-
-  if (currentBranchSha !== baseSha) {
-    runGit(repoDir, ["branch", "-f", fallbackBranch, resultSha]);
-    return {
-      fastForwarded: false,
-      branch: fallbackBranch,
-      resultSha,
-      reason:
-        "base branch " + baseBranch + " moved from " + baseSha.slice(0, 7) +
-        " to " + (currentBranchSha ? currentBranchSha.slice(0, 7) : "unknown"),
-    };
+): ResultBranchInfo {
+  const branch = resultBranchName(graphId);
+  const res = runGit(repoDir, ["branch", "-f", branch, resultSha]);
+  if (!res.ok) {
+    throw new Error("failed to set result branch " + branch + ": " + (res.stderr || res.stdout));
   }
-
-  const headBranchRes = runGit(repoDir, ["symbolic-ref", "--short", "-q", "HEAD"]);
-  const checkedOut = headBranchRes.ok && headBranchRes.stdout === baseBranch;
-
-  if (checkedOut) {
-    const status = runGit(repoDir, ["status", "--porcelain", "--", ".", ":(exclude).agents/graphs"]);
-    if (status.ok && status.stdout.length === 0) {
-      const ff = runGit(repoDir, ["merge", "--ff-only", resultSha]);
-      if (ff.ok) {
-        return { fastForwarded: true, branch: baseBranch, resultSha };
-      }
-    }
-    // Working tree became dirty or ff failed while checked out: leave result branch safely
-    runGit(repoDir, ["branch", "-f", fallbackBranch, resultSha]);
-    return {
-      fastForwarded: false,
-      branch: fallbackBranch,
-      resultSha,
-      reason: "could not fast-forward checked-out branch " + baseBranch + " cleanly",
-    };
-  }
-
-  // baseBranch is not currently checked out, and still at baseSha: safe atomic ref update
-  const upd = runGit(repoDir, ["update-ref", "refs/heads/" + baseBranch, resultSha, baseSha]);
-  if (upd.ok) {
-    return { fastForwarded: true, branch: baseBranch, resultSha };
-  }
-  runGit(repoDir, ["branch", "-f", fallbackBranch, resultSha]);
-  return {
-    fastForwarded: false,
-    branch: fallbackBranch,
-    resultSha,
-    reason: "failed to update ref refs/heads/" + baseBranch + ": " + upd.stderr,
-  };
+  return { branch, resultSha };
 }

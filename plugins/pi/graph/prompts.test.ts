@@ -1,21 +1,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { NodeRecord } from "./store.ts";
 import {
+  buildKickoffPrompt,
   buildMergePrompt,
-  buildPlannerPrompt,
   buildReplannerPrompt,
   buildValidationPrompt,
   buildWorkPrompt,
-  parseVerdict,
+  parseVerdictJson,
 } from "./prompts.ts";
+import type { NodeRecord } from "./store.ts";
 
-function sampleNode(overrides: Partial<NodeRecord> = {}): NodeRecord {
+function makeNode(overrides: Partial<NodeRecord> = {}): NodeRecord {
   return {
     id: "api-auth",
     input_node_ids: ["db-schema"],
-    task_description: "Implement /login endpoint with JWT tokens.",
-    definition_of_done: "Unit and integration tests pass; 401 on bad password.",
+    task_description: "Implement JWT authentication middleware",
+    definition_of_done: "Unit tests pass and invalid tokens return 401",
     work_agent: "builder",
     validator_agent: "validator",
     work_model: null,
@@ -25,12 +25,12 @@ function sampleNode(overrides: Partial<NodeRecord> = {}): NodeRecord {
     remediated_by: null,
     rework_depth: 0,
     max_rework_depth: 2,
-    worktree_path: "/repo/.worktrees/graph-0001/api-auth",
+    worktree_path: "/tmp/wt/api-auth",
     branch_name: "graph/0001/api-auth",
     start_sha: "1111111111111111111111111111111111111111",
     commit_sha: "2222222222222222222222222222222222222222",
     handoff_path: "/repo/.agents/graphs/0001/nodes/api-auth/handoff.md",
-    verdict_path: "/repo/.agents/graphs/0001/nodes/api-auth/verdict.md",
+    verdict_path: "/repo/.agents/graphs/0001/nodes/api-auth/verdict.json",
     active_session_id: null,
     respawns: 0,
     failure_phase: null,
@@ -45,115 +45,150 @@ function sampleNode(overrides: Partial<NodeRecord> = {}): NodeRecord {
   };
 }
 
-test("parseVerdict parses plain, markdown-formatted, and trailing verdicts", () => {
-  assert.equal(parseVerdict("All tests pass.\n\nVERDICT: PASS\n")?.verdict, "PASS");
-  assert.equal(parseVerdict("Missing 401 test.\n**VERDICT: FAIL**\n")?.verdict, "FAIL");
-  assert.equal(parseVerdict("## VERDICT: pass\nDetails here.")?.verdict, "PASS");
-  assert.equal(parseVerdict("`VERDICT: FAIL`")?.verdict, "FAIL");
-  // Uses last matching standalone verdict line if earlier line appeared
-  assert.equal(parseVerdict("Initially thought:\nVERDICT: PASS\nWait, test failed:\nVERDICT: FAIL")?.verdict, "FAIL");
+test("parseVerdictJson accepts valid pass/fail JSON and rejects malformed input", () => {
+  const pass = parseVerdictJson(
+    JSON.stringify({
+      verdict: "pass",
+      summary: "All tests pass",
+      findings: [{ criterion: "unit tests", status: "pass", evidence: "bun test: 10 passed" }],
+    }),
+  );
+  assert.equal(pass?.verdict, "pass");
+  assert.equal(pass?.findings.length, 1);
+
+  const fail = parseVerdictJson(
+    JSON.stringify({
+      verdict: "fail",
+      summary: "Missing 401 check",
+      findings: [{ criterion: "invalid tokens return 401", status: "fail", evidence: "got 500" }],
+    }),
+  );
+  assert.equal(fail?.verdict, "fail");
+
+  assert.equal(parseVerdictJson("not json"), null);
+  assert.equal(parseVerdictJson(JSON.stringify({ verdict: "maybe", summary: "x", findings: [] })), null);
+  assert.equal(parseVerdictJson(JSON.stringify({ verdict: "pass", summary: "", findings: [] })), null);
+  assert.equal(
+    parseVerdictJson(
+      JSON.stringify({ verdict: "pass", summary: "ok", findings: [{ criterion: "c", status: "unknown", evidence: "e" }] }),
+    ),
+    null,
+  );
 });
 
-test("parseVerdict returns null for missing or ambiguous verdict lines", () => {
-  assert.equal(parseVerdict("Everything looks good!"), null);
-  assert.equal(parseVerdict("VERDICT: PASS or FAIL"), null);
-  assert.equal(parseVerdict("VERDICT: MAYBE"), null);
-  assert.equal(parseVerdict(""), null);
+test("buildValidationPrompt is unbiased: includes DoD, both SHAs, verdict path, and NO handoff path or builder message", () => {
+  const node = makeNode();
+  const prompt = buildValidationPrompt({
+    goal: "Add user auth",
+    node,
+    startSha: node.start_sha!,
+    commitSha: node.commit_sha!,
+    verdictPath: node.verdict_path!,
+  });
+  assert.match(prompt, /Unit tests pass and invalid tokens return 401/);
+  assert.match(prompt, /1111111111111111111111111111111111111111/);
+  assert.match(prompt, /2222222222222222222222222222222222222222/);
+  assert.match(prompt, /verdict\.json/);
+  assert.match(prompt, /unverified until you check it/i);
+  assert.equal(prompt.includes("handoff.md"), false);
 });
 
-test("buildWorkPrompt includes task, DoD, upstream handoffs, handoff path, and remediation context", () => {
-  const prior = sampleNode({
+test("buildWorkPrompt includes upstream handoff paths, SHAs, interrupted note, and remediation context", () => {
+  const prior = makeNode({
     id: "api-auth",
     state: "FAILED",
     failure_phase: "validation",
-    failure_reason: "401 case not tested",
+    failure_reason: "Expired token returned 500",
   });
-  const rem = sampleNode({
-    id: "api-auth-fix1",
-    remediates: "api-auth",
-    rework_depth: 1,
-  });
+  const node = makeNode({ id: "api-auth-fix1", remediates: "api-auth", rework_depth: 1 });
   const prompt = buildWorkPrompt({
-    goal: "Add session auth",
-    node: rem,
+    goal: "Add user auth",
+    node,
     handoffPath: "/repo/.agents/graphs/0001/nodes/api-auth-fix1/handoff.md",
     upstreamHandoffs: [
-      { id: "db-schema", commitSha: "aaaa111", content: "Created users table." },
+      { id: "db-schema", commitSha: "aaaa111", handoffPath: "/repo/.agents/graphs/0001/nodes/db-schema/handoff.md", content: "Created users table" },
     ],
     priorAttempt: {
       node: prior,
-      handoff: "Implemented /login.",
-      verdict: "VERDICT: FAIL\nMissing 401 test.",
-      diffStat: "src/login.ts | 40 ++++",
+      verdict: {
+        verdict: "fail",
+        summary: "Expired token crashed",
+        findings: [{ criterion: "401 on expired", status: "fail", evidence: "returned 500" }],
+      },
     },
+    interrupted: true,
   });
-  assert.match(prompt, /Add session auth/);
-  assert.match(prompt, /api-auth-fix1/);
-  assert.match(prompt, /Created users table/);
-  assert.match(prompt, /Missing 401 test/);
-  assert.match(prompt, /\/repo\/\.agents\/graphs\/0001\/nodes\/api-auth-fix1\/handoff\.md/);
+  assert.match(prompt, /previous session was interrupted/i);
+  assert.match(prompt, /db-schema/);
+  assert.match(prompt, /handoff\.md/);
+  assert.match(prompt, /Prior Failed Attempt \(api-auth\)/);
+  assert.match(prompt, /returned 500/);
 });
 
-test("buildValidationPrompt includes commit range, diffStat, DoD, and verdict contract", () => {
-  const prompt = buildValidationPrompt({
-    goal: "Add session auth",
-    node: sampleNode(),
-    startSha: "1111111111111111111111111111111111111111",
-    commitSha: "2222222222222222222222222222222222222222",
-    diffStat: "src/login.ts | 40 ++++",
-    handoffContent: "Ran bun test, 5 passed.",
-  });
-  assert.match(prompt, /1111111111111111111111111111111111111111\.\.2222222222222222222222222222222222222222/);
-  assert.match(prompt, /Ran bun test, 5 passed/);
-  assert.match(prompt, /VERDICT: PASS/);
-  assert.match(prompt, /VERDICT: FAIL/);
-});
-
-test("buildMergePrompt lists conflicted files and upstream handoffs", () => {
-  const prompt = buildMergePrompt({
-    node: sampleNode({ id: "join", input_node_ids: ["left", "right"] }),
-    failedInputId: "right",
-    conflicts: ["src/routes.ts", "package.json"],
-    upstreamHandoffs: [
-      { id: "left", content: "Added /a route." },
-      { id: "right", content: "Added /b route." },
-    ],
-  });
-  assert.match(prompt, /src\/routes\.ts/);
-  assert.match(prompt, /Added \/a route/);
-  assert.match(prompt, /Added \/b route/);
-  assert.match(prompt, /git commit --no-edit/);
-});
-
-test("buildPlannerPrompt and buildReplannerPrompt include exact cli command paths", () => {
-  const plan = buildPlannerPrompt({
+test("buildKickoffPrompt states brainstorming overrides at top and bottom and references SKILL.md", () => {
+  const prompt = buildKickoffPrompt({
     graphDir: "/repo/.agents/graphs/0001-auth",
     cliPath: "/ext/graph/cli.ts",
+    skillPath: "/ext/graph/skill/SKILL.md",
+    nodeBin: "/usr/bin/node",
     goal: "Add auth",
     availableAgents: ["builder", "validator", "web-qa"],
   });
-  assert.match(plan, /node .*\/ext\/graph\/cli\.ts.*--graph .*apply/);
-  assert.match(plan, /web-qa/);
+  assert.match(prompt, /IMPORTANT OVERRIDES/);
+  assert.match(prompt, /Reminder of overrides/);
+  assert.match(prompt, /plan\.md/);
+  assert.match(prompt, /SKILL\.md/);
+  assert.match(prompt, /\/graph-start/);
+});
 
-  const replan = buildReplannerPrompt({
+test("buildReplannerPrompt offers remediate+escalate below limit, ONLY escalate at limit, and labels child message untrusted", () => {
+  const failedWork = makeNode({
+    state: "FAILED",
+    failure_phase: "work",
+    failure_reason: "no commit",
+    rework_depth: 0,
+    max_rework_depth: 2,
+  });
+  const p1 = buildReplannerPrompt({
     graphDir: "/repo/.agents/graphs/0001-auth",
     cliPath: "/ext/graph/cli.ts",
-    node: sampleNode({ state: "FAILED", failure_phase: "validation", failure_reason: "401 missing" }),
-    verdictContent: "VERDICT: FAIL\n401 missing",
-    downstreamNodes: [sampleNode({ id: "e2e", state: "WAITING" })],
+    nodeBin: "/usr/bin/node",
+    node: failedWork,
+    lastMessage: "I totally finished everything!",
+    downstreamNodes: [],
     atDepthLimit: false,
   });
-  assert.match(replan, /remediate api-auth/);
-  assert.match(replan, /escalate api-auth/);
-  assert.match(replan, /e2e/);
+  assert.match(p1, /UNTRUSTED CLAIM/);
+  assert.match(p1, /remediate api-auth/);
+  assert.match(p1, /escalate api-auth/);
 
-  const atLimit = buildReplannerPrompt({
+  const atLimit = makeNode({ state: "FAILED", failure_phase: "validation", rework_depth: 2, max_rework_depth: 2 });
+  const p2 = buildReplannerPrompt({
     graphDir: "/repo/.agents/graphs/0001-auth",
     cliPath: "/ext/graph/cli.ts",
-    node: sampleNode({ state: "FAILED", rework_depth: 2, max_rework_depth: 2 }),
+    nodeBin: "/usr/bin/node",
+    node: atLimit,
+    verdict: {
+      verdict: "fail",
+      summary: "Still failing",
+      findings: [{ criterion: "tests", status: "fail", evidence: "1 failed" }],
+    },
     downstreamNodes: [],
     atDepthLimit: true,
   });
-  assert.match(atLimit, /rework depth limit/i);
-  assert.match(atLimit, /escalate api-auth/);
+  assert.match(p2, /Only escalation is permitted/i);
+  assert.match(p2, /escalate api-auth/);
+  assert.equal(p2.includes("remediate api-auth"), false);
+});
+
+test("buildMergePrompt lists conflicts and resolve-only instructions", () => {
+  const prompt = buildMergePrompt({
+    node: makeNode({ id: "join" }),
+    failedInputId: "b",
+    conflicts: ["src/index.ts"],
+    upstreamHandoffs: [{ id: "a", content: "Added route A" }],
+  });
+  assert.match(prompt, /src\/index\.ts/);
+  assert.match(prompt, /Resolve-Only/i);
+  assert.match(prompt, /git commit --no-edit/);
 });

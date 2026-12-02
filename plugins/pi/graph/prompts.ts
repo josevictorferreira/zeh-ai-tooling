@@ -1,10 +1,10 @@
 import type { NodeRecord } from "./store.ts";
 
-// Prompt builders for builder, validator, merge-resolver, planner, and
-// re-planner turns, plus strict VERDICT: PASS|FAIL parsing.
+// Pure prompt builders for kickoff (planner), work, merge, unbiased validation,
+// and failure reports (re-planner), plus strict verdict.json parsing.
 
 const HANDOFF_CAP = 8_000;
-const VERDICT_CAP = 8_000;
+const LAST_MSG_CAP = 4_000;
 
 function clip(text: string, max: number): string {
   const trimmed = text.trim();
@@ -16,17 +16,99 @@ function shellQuote(value: string): string {
   return "'" + value.replace(/'/g, "'\\''") + "'";
 }
 
+export interface VerdictFinding {
+  criterion: string;
+  status: "pass" | "fail";
+  evidence: string;
+}
+
+export interface VerdictData {
+  verdict: "pass" | "fail";
+  summary: string;
+  findings: VerdictFinding[];
+}
+
+export function parseVerdictJson(raw: string): VerdictData | null {
+  if (!raw || !raw.trim()) return null;
+  let obj: unknown;
+  try {
+    obj = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!obj || typeof obj !== "object") return null;
+  const v = obj as Record<string, unknown>;
+  if (v.verdict !== "pass" && v.verdict !== "fail") return null;
+  if (typeof v.summary !== "string" || !v.summary.trim()) return null;
+  if (!Array.isArray(v.findings)) return null;
+  const findings: VerdictFinding[] = [];
+  for (const item of v.findings) {
+    if (!item || typeof item !== "object") return null;
+    const f = item as Record<string, unknown>;
+    if (typeof f.criterion !== "string" || !f.criterion.trim()) return null;
+    if (f.status !== "pass" && f.status !== "fail") return null;
+    if (typeof f.evidence !== "string") return null;
+    findings.push({ criterion: f.criterion, status: f.status, evidence: f.evidence });
+  }
+  return { verdict: v.verdict, summary: v.summary.trim(), findings };
+}
+
 export interface UpstreamHandoff {
   id: string;
   commitSha?: string | null;
-  content: string;
+  handoffPath?: string | null;
+  content?: string;
 }
 
 export interface PriorAttemptContext {
   node: NodeRecord;
-  handoff?: string;
-  verdict?: string;
+  verdict?: VerdictData | null;
+  verdictRaw?: string;
   diffStat?: string;
+}
+
+export function buildKickoffPrompt(opts: {
+  graphDir: string;
+  cliPath: string;
+  skillPath: string;
+  nodeBin: string;
+  goal: string;
+  availableAgents: string[];
+}): string {
+  const cliCmd = shellQuote(opts.nodeBin) + " " + shellQuote(opts.cliPath) + " " + shellQuote(opts.graphDir);
+  const planPath = opts.graphDir + "/plan.md";
+  const draftPath = opts.graphDir + "/graph.draft.json";
+
+  return [
+    "# Graph Planning Session",
+    "",
+    "**Goal:** " + opts.goal,
+    "**Graph directory:** `" + opts.graphDir + "`",
+    "",
+    "**IMPORTANT OVERRIDES for brainstorming (read carefully):**",
+    "1. Write the resulting plan ONLY to `" + planPath + "` (never under `docs/` or `.agents/specs/`).",
+    "2. STOP after writing `" + planPath + "` — do NOT invoke any implementation-plan skill or start implementing code.",
+    "",
+    "## Workflow",
+    "1. Load and follow the `brainstorming` skill to resolve ambiguities and agree an explicit, testable Definition of Done with the user (honoring the two overrides above).",
+    "2. Write `" + planPath + "` with these exact fixed sections (describe WHAT is built and HOW it is accepted — no graph topology, agents, or models):",
+    "   - `## Goal`",
+    "   - `## Scope` (In scope / Out of scope)",
+    "   - `## Decisions`",
+    "   - `## Definition of Done` (checkable items)",
+    "3. Read `" + opts.skillPath + "` for the Graph CLI reference and DAG sizing rules.",
+    "   - Available agents: " + [...opts.availableAgents].sort().join(", "),
+    "4. Write `" + draftPath + "` and apply + validate it:",
+    "   ```sh",
+    "   " + cliCmd + " apply " + shellQuote(draftPath),
+    "   " + cliCmd + " validate",
+    "   " + cliCmd + " render",
+    "   ```",
+    "   Fix any validation errors reported by `validate`.",
+    "5. Show the `render` topology output to the user and tell them to run `/graph-start` when ready to execute.",
+    "",
+    "**Reminder of overrides:** Write ONLY to `" + planPath + "` and stop after building & validating the graph — do NOT write under `docs/`, do NOT run an implementation-plan skill, and do NOT write implementation code.",
+  ].join("\n");
 }
 
 export function buildWorkPrompt(opts: {
@@ -35,25 +117,39 @@ export function buildWorkPrompt(opts: {
   handoffPath: string;
   upstreamHandoffs: UpstreamHandoff[];
   priorAttempt?: PriorAttemptContext;
+  interrupted?: boolean;
 }): string {
-  const { goal, node, handoffPath, upstreamHandoffs, priorAttempt } = opts;
+  const { goal, node, handoffPath, upstreamHandoffs, priorAttempt, interrupted } = opts;
   const sections: string[] = [
     "# Graph Node: " + node.id,
     "",
     "**Graph Goal:** " + goal,
     "",
+  ];
+
+  if (interrupted) {
+    sections.push(
+      "**Note:** A previous session was interrupted; inspect `git status` and `git log` and continue.",
+      "",
+    );
+  }
+
+  sections.push(
     "## Task Description",
     node.task_description,
     "",
     "## Definition of Done",
     node.definition_of_done,
-  ];
+  );
 
   if (upstreamHandoffs.length > 0) {
-    sections.push("", "## Upstream Handoffs");
+    sections.push("", "## Upstream Nodes");
     for (const up of upstreamHandoffs) {
-      const sha = up.commitSha ? " (`" + up.commitSha.slice(0, 7) + "`)" : "";
-      sections.push("", "### " + up.id + sha, clip(up.content, HANDOFF_CAP));
+      const meta: string[] = [];
+      if (up.commitSha) meta.push("commit `" + up.commitSha + "`");
+      if (up.handoffPath) meta.push("handoff `" + up.handoffPath + "`");
+      sections.push("", "### " + up.id + (meta.length ? " (" + meta.join(", ") + ")" : ""));
+      if (up.content) sections.push(clip(up.content, HANDOFF_CAP));
     }
   }
 
@@ -62,7 +158,7 @@ export function buildWorkPrompt(opts: {
       "",
       "## Prior Failed Attempt (" + priorAttempt.node.id + ")",
       "This node remediates `" + priorAttempt.node.id + "` (rework depth " +
-        node.rework_depth + "/" + node.max_rework_depth + ").",
+        node.rework_depth + "/" + node.max_rework_depth + "). Your worktree starts from the prior attempt's commit.",
     );
     if (priorAttempt.node.failure_phase || priorAttempt.node.failure_reason) {
       sections.push(
@@ -74,19 +170,21 @@ export function buildWorkPrompt(opts: {
     if (priorAttempt.diffStat) {
       sections.push("", "### Prior Diff Stat", "```", clip(priorAttempt.diffStat, 2_000), "```");
     }
-    if (priorAttempt.handoff) {
-      sections.push("", "### Prior Handoff", clip(priorAttempt.handoff, HANDOFF_CAP));
-    }
     if (priorAttempt.verdict) {
-      sections.push("", "### Prior Validation Verdict", clip(priorAttempt.verdict, VERDICT_CAP));
+      sections.push("", "### Prior Validation Findings", priorAttempt.verdict.summary);
+      for (const f of priorAttempt.verdict.findings) {
+        sections.push("- [" + f.status.toUpperCase() + "] " + f.criterion + ": " + f.evidence);
+      }
+    } else if (priorAttempt.verdictRaw) {
+      sections.push("", "### Prior Validation Output", clip(priorAttempt.verdictRaw, LAST_MSG_CAP));
     }
   }
 
   sections.push(
     "",
     "## Completion Requirements",
-    "1. Commit all your changes on the current worktree branch with a descriptive message. `git status` MUST be clean.",
-    "2. Write a concise handoff note (changes made, tests/checks run and results, caveats for downstream nodes) to:",
+    "1. Commit ALL your changes on the current worktree branch with a clear message. `git status` MUST be clean.",
+    "2. Write a non-empty handoff note (summary, files changed, key decisions, how to verify) to:",
     "   `" + handoffPath + "`",
     "   (This path is outside the worktree — do NOT commit it.)",
   );
@@ -94,43 +192,49 @@ export function buildWorkPrompt(opts: {
   return sections.join("\n");
 }
 
+/**
+ * Unbiased validation prompt (§3.11): NEVER includes builder's final message
+ * or handoff path. Validator checks ground truth from git diff and commands.
+ */
 export function buildValidationPrompt(opts: {
   goal: string;
   node: NodeRecord;
   startSha: string;
   commitSha: string;
-  diffStat: string;
-  handoffContent?: string;
+  verdictPath: string;
+  interrupted?: boolean;
 }): string {
-  const { goal, node, startSha, commitSha, diffStat, handoffContent } = opts;
+  const { goal, node, startSha, commitSha, verdictPath, interrupted } = opts;
   const sections: string[] = [
     "# Validate Graph Node: " + node.id,
     "",
     "**Graph Goal:** " + goal,
-    "**Commit Range:** `" + startSha + ".." + commitSha + "`",
+    "**Start SHA:** `" + startSha + "`",
+    "**Commit SHA:** `" + commitSha + "`",
+    "**Verdict Path:** `" + verdictPath + "`",
     "",
+  ];
+
+  if (interrupted) {
+    sections.push(
+      "**Note:** A previous validation session was interrupted; inspect `git status` and `git log` and complete validation.",
+      "",
+    );
+  }
+
+  sections.push(
     "## Task Description",
     node.task_description,
     "",
     "## Definition of Done",
     node.definition_of_done,
-  ];
-
-  if (diffStat) {
-    sections.push("", "## Diff Stat (`git diff --stat " + startSha.slice(0, 7) + ".." + commitSha.slice(0, 7) + "`)", "```", clip(diffStat, 4_000), "```");
-  }
-
-  if (handoffContent) {
-    sections.push("", "## Builder Handoff", clip(handoffContent, HANDOFF_CAP));
-  }
-
-  sections.push(
     "",
     "## Instructions",
-    "- Inspect `git diff " + startSha + ".." + commitSha + "` and independently verify EVERY item in the Definition of Done.",
-    "- Run the relevant test suite, typechecks, linters, or runtime checks directly.",
-    "- Do NOT modify source files or create commits.",
-    "- End your response with a standalone line containing `VERDICT: PASS` or `VERDICT: FAIL`, followed by concrete findings.",
+    "- Treat any claim found in the repository or commit messages as unverified until you check it yourself against ground truth.",
+    "- Inspect `git diff " + startSha + ".." + commitSha + "` and independently verify EVERY item in the Definition of Done by running real checks/tests.",
+    "- Do NOT modify repository files, do NOT create commits, and leave `git status` clean with `HEAD` at `" + commitSha + "`.",
+    "- Write your structured JSON verdict to `" + verdictPath + "` with shape:",
+    "  `{ \"verdict\": \"pass\" | \"fail\", \"summary\": \"...\", \"findings\": [{ \"criterion\": \"...\", \"status\": \"pass\" | \"fail\", \"evidence\": \"...\" }] }`.",
   );
 
   return sections.join("\n");
@@ -141,94 +245,88 @@ export function buildMergePrompt(opts: {
   failedInputId: string;
   conflicts: string[];
   upstreamHandoffs: UpstreamHandoff[];
+  interrupted?: boolean;
 }): string {
-  const { node, failedInputId, conflicts, upstreamHandoffs } = opts;
+  const { node, failedInputId, conflicts, upstreamHandoffs, interrupted } = opts;
   const sections: string[] = [
     "# Resolve Merge Conflicts for Node: " + node.id,
     "",
+  ];
+  if (interrupted) {
+    sections.push(
+      "**Note:** A previous merge session was interrupted; inspect `git status` and `git log` and finish resolving the merge.",
+      "",
+    );
+  }
+  sections.push(
     "Merging upstream input `" + failedInputId + "` into the worktree for `" + node.id + "` produced conflicts in:",
     ...conflicts.map((f) => "- `" + f + "`"),
-  ];
+  );
 
   if (upstreamHandoffs.length > 0) {
     sections.push("", "## Upstream Handoffs");
     for (const up of upstreamHandoffs) {
-      sections.push("", "### " + up.id, clip(up.content, HANDOFF_CAP));
+      sections.push("", "### " + up.id + (up.handoffPath ? " (`" + up.handoffPath + "`)" : ""));
+      if (up.content) sections.push(clip(up.content, HANDOFF_CAP));
     }
   }
 
   sections.push(
     "",
-    "## Instructions",
-    "1. Inspect the conflicts (`git diff --name-only --diff-filter=U`) and resolve all conflict markers cleanly, preserving both upstream changes.",
-    "2. Stage resolved files and run `git commit --no-edit`.",
-    "3. Do NOT start implementing `" + node.id + "`'s task — only finish the merge cleanly.",
+    "## Resolve-Only Instructions",
+    "1. Inspect conflicted files (`git diff --name-only --diff-filter=U`) and resolve all conflict markers cleanly, preserving both upstream changes.",
+    "2. Stage resolved files (`git add ...`) and complete the merge (`git commit --no-edit`).",
+    "3. Do NOT start implementing `" + node.id + "`'s task — ONLY complete the merge and leave `git status` clean.",
   );
 
   return sections.join("\n");
 }
 
-export function buildPlannerPrompt(opts: {
-  graphDir: string;
-  cliPath: string;
-  goal: string;
-  availableAgents: string[];
-}): string {
-  const cmdBase = "node " + shellQuote(opts.cliPath) + " --graph " + shellQuote(opts.graphDir);
-  return [
-    "# Graph Planning Session",
-    "",
-    "A new task graph has been initialized in `" + opts.graphDir + "`.",
-    "",
-    "**Goal:** " + opts.goal,
-    "",
-    "## Your Role (Planner)",
-    "1. Explore the codebase as needed (you may launch `explorer` subagents) and discuss architecture, scope, and task boundaries with the user.",
-    "2. Decompose the goal into a DAG of well-scoped, independently verifiable nodes.",
-    "   - Valid DAG with a **single terminal node** (e.g., an integration/final-verification node if parallel branches exist).",
-    "   - Each node needs a kebab-case `id`, `input_node_ids` (array of upstream node IDs), clear `task_description`, and concrete, testable `definition_of_done`.",
-    "   - Available agents: " + opts.availableAgents.sort().join(", ") + " (defaults: `work_agent: \"builder\"`, `validator_agent: \"validator\"`; use `validator_agent: \"web-qa\"` for browser/UI verification).",
-    "   - Optional `settings`: `max_parallel` (default 4), `max_rework_depth` (default 2), `node_timeout_min` (default 90), `worktree_setup` (shell command to run in each new worktree, e.g. `bun install`).",
-    "3. Write a draft JSON file (`{ \"settings\": {...}, \"nodes\": [...] }`) and apply it via:",
-    "   ```sh",
-    "   " + cmdBase + " apply <draft.json>",
-    "   ```",
-    "   `apply` runs pre-flight checks, updates `graph.db` + `graph.json`, regenerates `plan.md`, and prints the ASCII DAG.",
-    "4. Iterate with the user until they are happy with the plan. Do NOT start implementing code — execution starts when the user runs `/graph approve`.",
-  ].join("\n");
-}
-
 export function buildReplannerPrompt(opts: {
   graphDir: string;
   cliPath: string;
+  nodeBin: string;
   node: NodeRecord;
-  verdictContent?: string;
-  handoffContent?: string;
-  diffStat?: string;
+  verdict?: VerdictData | null;
+  lastMessage?: string;
   downstreamNodes: NodeRecord[];
   atDepthLimit: boolean;
 }): string {
-  const { graphDir, cliPath, node, verdictContent, handoffContent, diffStat, downstreamNodes, atDepthLimit } = opts;
-  const cmdBase = "node " + shellQuote(cliPath) + " --graph " + shellQuote(graphDir);
+  const { graphDir, cliPath, nodeBin, node, verdict, lastMessage, downstreamNodes, atDepthLimit } = opts;
+  const cmdBase = shellQuote(nodeBin) + " " + shellQuote(cliPath) + " " + shellQuote(graphDir);
 
   const sections: string[] = [
-    "# Graph Node Failed: " + node.id,
+    "# Graph Node Failure: " + node.id,
     "",
-    "Node `" + node.id + "` entered `FAILED` during phase `" + (node.failure_phase ?? "unknown") +
-      "` (rework depth " + node.rework_depth + "/" + node.max_rework_depth + ").",
+    "- **Node:** `" + node.id + "`",
+    "- **Phase:** `" + (node.failure_phase ?? "unknown") + "`",
+    "- **Rework Depth:** " + node.rework_depth + "/" + node.max_rework_depth,
+    "",
+    "## Task Description",
+    node.task_description,
+    "",
+    "## Definition of Done",
+    node.definition_of_done,
   ];
-  if (node.failure_reason) {
-    sections.push("", "**Failure Reason:** " + node.failure_reason);
+
+  if (node.failure_phase === "validation" && verdict) {
+    sections.push("", "## Validation Verdict (" + verdict.verdict.toUpperCase() + ")", verdict.summary);
+    for (const f of verdict.findings) {
+      sections.push("- [" + f.status.toUpperCase() + "] " + f.criterion + " — " + f.evidence);
+    }
+  } else {
+    if (node.failure_reason) {
+      sections.push("", "## Failure Reason", node.failure_reason);
+    }
+    if (lastMessage && lastMessage.trim()) {
+      sections.push(
+        "",
+        "## Child's Last Message (UNTRUSTED CLAIM — verify independently)",
+        clip(lastMessage, LAST_MSG_CAP),
+      );
+    }
   }
-  if (diffStat) {
-    sections.push("", "## Diff Stat", "```", clip(diffStat, 2_000), "```");
-  }
-  if (handoffContent) {
-    sections.push("", "## Builder Handoff", clip(handoffContent, 4_000));
-  }
-  if (verdictContent) {
-    sections.push("", "## Validator Verdict", clip(verdictContent, 4_000));
-  }
+
   if (downstreamNodes.length > 0) {
     sections.push(
       "",
@@ -239,55 +337,33 @@ export function buildReplannerPrompt(opts: {
 
   sections.push(
     "",
-    "## Your Role (Re-planner)",
-    "Diagnose the failure (use `" + cmdBase + " inspect " + node.id + "` or read files if needed), classify it as `implementation` (builder mistake / fixable rework) or `spec` (ambiguous, impossible, or contradicting requirements), and take ONE action via the graph CLI. Do NOT edit repository source code directly.",
+    "## Re-planner Action Required",
+    "Classify this failure as **implementation** (fixable code/test defect) or **spec/plan** (ambiguous, impossible, or contradictory Definition of Done). Do NOT edit repository source code directly.",
   );
 
   if (atDepthLimit) {
     sections.push(
       "",
-      "**Rework depth limit reached (" + node.rework_depth + "/" + node.max_rework_depth + ").** Automatic remediation is disallowed; you MUST escalate:",
+      "**Rework depth limit reached (" + node.rework_depth + "/" + node.max_rework_depth + ").** Only escalation is permitted:",
       "```sh",
-      cmdBase + " escalate " + node.id + " --class implementation --reason \"...\"",
+      cmdBase + " escalate " + node.id + " --class implementation --reason \"<concrete blocker>\"",
       "```",
-      "(or `--class spec` if this is a specification issue), then explain the blocker clearly to the user.",
+      "(or `--class spec` if this is a specification issue), then explain the blocker to the user.",
     );
   } else {
+    const nextId = node.id + "-fix" + (node.rework_depth + 1);
     sections.push(
       "",
-      "- **If `implementation` failure:** write updated task & DoD files and remediate (rewires all downstream inputs atomically):",
+      "- **If implementation failure:** write a remediation JSON file (`{ \"id\": \"" + nextId + "\", \"task_description\": \"...\", \"definition_of_done\": \"...\" }`) and run:",
       "  ```sh",
-      "  " + cmdBase + " remediate " + node.id + " --id " + node.id + "-fix" + (node.rework_depth + 1) +
-        " --task-file <task.md> --dod-file <dod.md> --class implementation",
+      "  " + cmdBase + " remediate " + node.id + " <remediate.json> --class implementation",
       "  ```",
-      "  (Optionally adjust downstream `WAITING` nodes with `" + cmdBase + " update-node <id> ...`.)",
-      "- **If `spec` failure:** escalate to the user instead of retrying:",
+      "- **If spec/plan failure:** escalate to the user instead of retrying:",
       "  ```sh",
-      "  " + cmdBase + " escalate " + node.id + " --class spec --reason \"...\"",
+      "  " + cmdBase + " escalate " + node.id + " --class spec --reason \"<why DoD/spec needs human decision>\"",
       "  ```",
     );
   }
 
   return sections.join("\n");
-}
-
-const VERDICT_LINE_RE = /^\s*(?:#{1,6}\s*)?[*_`]*VERDICT\s*:\s*(PASS|FAIL)[*_`]*\s*$/i;
-
-export function parseVerdict(text: string): { verdict: "PASS" | "FAIL"; findings: string } | null {
-  if (!text || !text.trim()) return null;
-  const lines = text.split(/\r?\n/);
-  let matchIdx = -1;
-  let verdict: "PASS" | "FAIL" | null = null;
-  for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(VERDICT_LINE_RE);
-    if (m) {
-      matchIdx = i;
-      verdict = m[1].toUpperCase() as "PASS" | "FAIL";
-    }
-  }
-  if (!verdict || matchIdx < 0) return null;
-  const after = lines.slice(matchIdx + 1).join("\n").trim();
-  const before = lines.slice(0, matchIdx).join("\n").trim();
-  const findings = after || before || text.trim();
-  return { verdict, findings };
 }

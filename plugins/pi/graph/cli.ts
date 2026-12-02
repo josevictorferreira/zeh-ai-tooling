@@ -1,7 +1,7 @@
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { checkDag, discoverAgentNames } from "./preflight.ts";
-import { renderAscii, renderMarkdown } from "./render.ts";
+import { renderAscii, renderMermaid } from "./render.ts";
 import {
   applyGraph,
   escalate,
@@ -13,351 +13,366 @@ import {
   type FailureClass,
   type GraphDraft,
   type NodePatch,
-  type Store,
+  type RemediationSpec,
 } from "./store.ts";
 
-// Standalone CLI for reading and mutating a graph SQLite store.
-// Invoked by planner/re-planner sessions and humans via `node cli.ts ...`.
-// Uses Node built-ins only — no Pi dependency.
+// Standalone Node CLI for planner and re-planner graph mutations.
+// Runs directly under plain `node` with no Pi imports or build step.
+//
+// Invocation: node cli.ts <graph-dir> <command> [args...]
+// (Also accepts `--graph <dir>` or `PI_GRAPH_DIR` / latest `.agents/graphs/*`.)
+// Exits with code 2 immediately when `PI_SUBAGENT_TASK` is set.
 
-const NODE_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
-
-function usage(): string {
-  return [
-    "Usage: node cli.ts [--graph <dir>] <command> [options]",
-    "",
-    "Commands:",
-    "  apply <file|->                    Replace draft nodes & settings (PLANNING only)",
-    "  remediate <failed-id> --id <new> --task-file <f> --dod-file <f>",
-    "            [--work-agent <a>] [--validator-agent <a>]",
-    "            [--work-model <m>] [--validator-model <m>]",
-    "            [--class implementation|spec] [--human]",
-    "  escalate <failed-id> --class implementation|spec --reason <text>",
-    "  update-node <waiting-id> [--task-file <f>] [--dod-file <f>]",
-    "            [--work-agent <a>] [--validator-agent <a>]",
-    "            [--work-model <m>] [--validator-model <m>]",
-    "  status [--json]                   Show current graph state",
-    "  inspect <node-id>                 Show node details, sessions, handoff, verdict",
-  ].join("\n");
-}
-
-interface ParsedFlags {
-  positionals: string[];
-  values: Record<string, string>;
-  booleans: Set<string>;
-}
-
-const VALUE_FLAGS = new Set([
-  "graph",
-  "id",
-  "task-file",
-  "dod-file",
-  "task",
-  "dod",
-  "work-agent",
-  "validator-agent",
-  "work-model",
-  "validator-model",
-  "class",
-  "reason",
-  "reason-file",
+const COMMANDS = new Set([
+  "apply",
+  "validate",
+  "show",
+  "render",
+  "status",
+  "inspect",
+  "update-node",
+  "remediate",
+  "escalate",
 ]);
 
-const BOOL_FLAGS = new Set(["human", "json", "help"]);
+function die(message: string, code = 1): never {
+  process.stderr.write("error: " + message + "\n");
+  process.exit(code);
+}
 
-function parseArgs(argv: string[]): ParsedFlags {
-  const positionals: string[] = [];
-  const values: Record<string, string> = {};
-  const booleans = new Set<string>();
+function readJsonInput(source: string): unknown {
+  const raw = source === "-" ? readFileSync(0, "utf8") : readFileSync(source, "utf8");
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    die("invalid JSON in " + source + ": " + (err instanceof Error ? err.message : String(err)));
+  }
+}
+
+function readTextFile(path: string): string {
+  try {
+    return readFileSync(path, "utf8").trim();
+  } catch (err) {
+    die("cannot read file \"" + path + "\": " + (err instanceof Error ? err.message : String(err)));
+  }
+}
+
+interface ParsedArgs {
+  graphDir?: string;
+  command: string;
+  positionals: string[];
+  flags: Record<string, string | boolean>;
+}
+
+function parseArgs(argv: string[]): ParsedArgs {
+  let graphDir: string | undefined;
+  const rawPos: string[] = [];
+  const flags: Record<string, string | boolean> = {};
 
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === "-h" || arg === "--help") {
-      booleans.add("help");
-      continue;
-    }
-    if (arg.startsWith("--") && arg.length > 2) {
-      const eq = arg.indexOf("=");
-      const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2);
-      if (BOOL_FLAGS.has(name)) {
-        booleans.add(name);
-        continue;
-      }
-      if (VALUE_FLAGS.has(name)) {
-        if (eq > 0) {
-          values[name] = arg.slice(eq + 1);
+    const a = argv[i];
+    if (a === "--graph" || a === "-g") {
+      graphDir = argv[++i];
+      if (!graphDir) die("--graph requires a directory path");
+    } else if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      if (eq > 2) {
+        flags[a.slice(2, eq)] = a.slice(eq + 1);
+      } else {
+        const key = a.slice(2);
+        const next = argv[i + 1];
+        if (next !== undefined && !next.startsWith("--") && key !== "json" && key !== "human" && key !== "mermaid") {
+          flags[key] = next;
+          i++;
         } else {
-          if (i + 1 >= argv.length) throw new Error("flag --" + name + " requires a value");
-          values[name] = argv[++i];
+          flags[key] = true;
         }
-        continue;
       }
-      throw new Error("unknown flag: --" + name);
+    } else {
+      rawPos.push(a);
     }
-    positionals.push(arg);
   }
 
-  return { positionals, values, booleans };
+  // Support both `<graphDir> <command> ...` (§3.6) and `<command> ... --graph <dir>`
+  let command: string;
+  let positionals: string[];
+  if (!graphDir && rawPos.length >= 2 && !COMMANDS.has(rawPos[0]) && COMMANDS.has(rawPos[1])) {
+    graphDir = rawPos[0];
+    command = rawPos[1];
+    positionals = rawPos.slice(2);
+  } else {
+    command = rawPos[0] ?? "";
+    positionals = rawPos.slice(1);
+  }
+
+  return { graphDir, command, positionals, flags };
 }
 
 function resolveGraphDir(explicit?: string): string {
-  if (explicit) return resolve(explicit);
-  if (process.env.PI_GRAPH_DIR) return resolve(process.env.PI_GRAPH_DIR);
-  const graphsRoot = resolve(process.cwd(), ".agents", "graphs");
-  if (!existsSync(graphsRoot)) {
-    throw new Error("no --graph specified and " + graphsRoot + " does not exist");
+  const fromEnv = explicit ?? process.env.PI_GRAPH_DIR;
+  if (fromEnv) {
+    const full = resolve(fromEnv);
+    if (!existsSync(join(full, "graph.db"))) {
+      die("no graph.db found in " + full);
+    }
+    return full;
   }
-  const entries = readdirSync(graphsRoot, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && existsSync(join(graphsRoot, d.name, "graph.db")))
-    .map((d) => d.name)
+  const base = resolve(process.cwd(), ".agents", "graphs");
+  if (!existsSync(base)) {
+    die("no graph directory specified and " + base + " does not exist");
+  }
+  const dirs = readdirSync(base)
+    .map((name) => join(base, name))
+    .filter((p) => {
+      try {
+        return statSync(p).isDirectory() && existsSync(join(p, "graph.db"));
+      } catch {
+        return false;
+      }
+    })
     .sort();
-  if (entries.length === 0) {
-    throw new Error("no graphs found in " + graphsRoot);
+  if (dirs.length === 0) {
+    die("no graph.db found under " + base);
   }
-  return join(graphsRoot, entries[entries.length - 1]);
+  return dirs[dirs.length - 1];
 }
 
-function writePlanMarkdown(store: Store): void {
-  const snap = load(store);
-  writeFileSync(join(store.graphDir, "plan.md"), renderMarkdown(snap), "utf8");
-}
-
-function readTextOption(values: Record<string, string>, fileKey: string, inlineKey: string): string | undefined {
-  if (values[fileKey] !== undefined) {
-    return readFileSync(values[fileKey], "utf8").trim();
-  }
-  if (values[inlineKey] !== undefined) {
-    return values[inlineKey].trim();
-  }
-  return undefined;
+function strFlag(flags: Record<string, string | boolean>, name: string): string | undefined {
+  const v = flags[name];
+  return typeof v === "string" ? v : undefined;
 }
 
 function assertAgentKnown(role: string, name: string | undefined, known: ReadonlySet<string>): void {
-  if (name === undefined) return;
-  if (!known.has(name)) {
-    throw new Error("unknown " + role + " \"" + name + "\"; known: " + [...known].sort().join(", "));
+  if (name !== undefined && !known.has(name)) {
+    die("unknown " + role + " \"" + name + "\" (known: " + [...known].sort().join(", ") + ")");
   }
-}
-
-function cmdApply(store: Store, args: ParsedFlags): void {
-  const file = args.positionals[1];
-  if (!file) throw new Error("apply requires a JSON file path (or '-' for stdin)");
-  const raw = file === "-" ? readFileSync(0, "utf8") : readFileSync(file, "utf8");
-  let draft: GraphDraft;
-  try {
-    draft = JSON.parse(raw) as GraphDraft;
-  } catch (err) {
-    throw new Error("invalid JSON in " + file + ": " + (err as Error).message);
-  }
-  if (!draft || typeof draft !== "object" || !Array.isArray(draft.nodes)) {
-    throw new Error("draft JSON must be an object with a \"nodes\" array");
-  }
-  const known = discoverAgentNames();
-  const check = checkDag(draft.nodes, { knownAgents: known, settings: draft.settings });
-  if (!check.ok) {
-    throw new Error("preflight failed:\n- " + check.errors.join("\n- "));
-  }
-  applyGraph(store, draft);
-  writePlanMarkdown(store);
-  process.stdout.write(renderAscii(load(store)) + "\n");
-}
-
-function cmdRemediate(store: Store, args: ParsedFlags): void {
-  const failedId = args.positionals[1];
-  if (!failedId) throw new Error("remediate requires <failed-id>");
-  const newId = args.values["id"];
-  if (!newId || !NODE_ID_RE.test(newId)) {
-    throw new Error("remediate requires --id <new-id> matching " + NODE_ID_RE.source);
-  }
-  const taskDescription = readTextOption(args.values, "task-file", "task");
-  const definitionOfDone = readTextOption(args.values, "dod-file", "dod");
-  if (!taskDescription) throw new Error("remediate requires --task-file <f> (non-empty)");
-  if (!definitionOfDone) throw new Error("remediate requires --dod-file <f> (non-empty)");
-
-  const known = discoverAgentNames();
-  assertAgentKnown("work_agent", args.values["work-agent"], known);
-  assertAgentKnown("validator_agent", args.values["validator-agent"], known);
-
-  const cls = args.values["class"] as FailureClass | undefined;
-  if (cls !== undefined && cls !== "implementation" && cls !== "spec") {
-    throw new Error("--class must be \"implementation\" or \"spec\"");
-  }
-
-  const created = remediate(
-    store,
-    failedId,
-    {
-      id: newId,
-      task_description: taskDescription,
-      definition_of_done: definitionOfDone,
-      work_agent: args.values["work-agent"],
-      validator_agent: args.values["validator-agent"],
-      work_model: args.values["work-model"],
-      validator_model: args.values["validator-model"],
-    },
-    { human: args.booleans.has("human"), failureClass: cls },
-  );
-  writePlanMarkdown(store);
-  process.stdout.write(
-    "remediated " + failedId + " -> " + created.id +
-      " (depth " + created.rework_depth + "/" + created.max_rework_depth + ")\n",
-  );
-}
-
-function cmdEscalate(store: Store, args: ParsedFlags): void {
-  const failedId = args.positionals[1];
-  if (!failedId) throw new Error("escalate requires <failed-id>");
-  const cls = args.values["class"];
-  if (cls !== "implementation" && cls !== "spec") {
-    throw new Error("escalate requires --class implementation|spec");
-  }
-  const reason = readTextOption(args.values, "reason-file", "reason");
-  if (!reason) throw new Error("escalate requires --reason <text> (or --reason-file <f>)");
-  escalate(store, failedId, { failureClass: cls, reason });
-  writePlanMarkdown(store);
-  process.stdout.write("escalated " + failedId + " -> NEEDS_HUMAN (" + cls + ")\n");
-}
-
-function cmdUpdateNode(store: Store, args: ParsedFlags): void {
-  const waitingId = args.positionals[1];
-  if (!waitingId) throw new Error("update-node requires <waiting-id>");
-  const known = discoverAgentNames();
-  assertAgentKnown("work_agent", args.values["work-agent"], known);
-  assertAgentKnown("validator_agent", args.values["validator-agent"], known);
-
-  const patch: NodePatch = {};
-  const taskDescription = readTextOption(args.values, "task-file", "task");
-  const definitionOfDone = readTextOption(args.values, "dod-file", "dod");
-  if (taskDescription !== undefined) {
-    if (!taskDescription) throw new Error("task_description cannot be empty");
-    patch.task_description = taskDescription;
-  }
-  if (definitionOfDone !== undefined) {
-    if (!definitionOfDone) throw new Error("definition_of_done cannot be empty");
-    patch.definition_of_done = definitionOfDone;
-  }
-  if (args.values["work-agent"] !== undefined) patch.work_agent = args.values["work-agent"];
-  if (args.values["validator-agent"] !== undefined) patch.validator_agent = args.values["validator-agent"];
-  if (args.values["work-model"] !== undefined) patch.work_model = args.values["work-model"] || null;
-  if (args.values["validator-model"] !== undefined) patch.validator_model = args.values["validator-model"] || null;
-
-  if (Object.keys(patch).length === 0) {
-    throw new Error("update-node requires at least one field flag");
-  }
-
-  patchNode(store, waitingId, patch, { requireState: "WAITING" });
-  writePlanMarkdown(store);
-  process.stdout.write("updated " + waitingId + "\n");
-}
-
-function cmdStatus(store: Store, args: ParsedFlags): void {
-  const snap = load(store);
-  if (args.booleans.has("json")) {
-    process.stdout.write(JSON.stringify(snap, null, 2) + "\n");
-  } else {
-    process.stdout.write(renderAscii(snap) + "\n");
-  }
-}
-
-function cmdInspect(store: Store, args: ParsedFlags): void {
-  const nodeId = args.positionals[1];
-  if (!nodeId) throw new Error("inspect requires <node-id>");
-  const node = loadNode(store, nodeId);
-  if (!node) throw new Error("node \"" + nodeId + "\" not found");
-
-  const lines: string[] = [
-    "Node: " + node.id,
-    "State: " + node.state,
-    "Inputs: " + (node.input_node_ids.length ? node.input_node_ids.join(", ") : "(none)"),
-    "Agents: work=" + node.work_agent + (node.work_model ? " (" + node.work_model + ")" : "") +
-      ", validator=" + node.validator_agent + (node.validator_model ? " (" + node.validator_model + ")" : ""),
-    "Rework depth: " + node.rework_depth + "/" + node.max_rework_depth,
-  ];
-  if (node.remediates) lines.push("Remediates: " + node.remediates);
-  if (node.remediated_by) lines.push("Remediated by: " + node.remediated_by);
-  if (node.branch_name) lines.push("Branch: " + node.branch_name);
-  if (node.worktree_path) lines.push("Worktree: " + node.worktree_path);
-  if (node.start_sha) lines.push("Start SHA: " + node.start_sha);
-  if (node.commit_sha) lines.push("Commit SHA: " + node.commit_sha);
-  if (node.failure_phase || node.failure_class || node.failure_reason) {
-    lines.push(
-      "Failure: " +
-        [node.failure_phase, node.failure_class].filter(Boolean).join("/") +
-        (node.failure_reason ? " — " + node.failure_reason : ""),
-    );
-  }
-  lines.push(
-    "Usage: " + node.input_tokens + " in / " + node.output_tokens + " out ($" + node.estimated_cost.toFixed(4) + ")",
-  );
-  lines.push("", "--- Task ---", node.task_description);
-  lines.push("", "--- Definition of Done ---", node.definition_of_done);
-
-  if (node.sessions.length > 0) {
-    lines.push("", "--- Sessions (" + node.sessions.length + ") ---");
-    for (const s of node.sessions) {
-      lines.push(
-        "  " + s.id + " [" + s.role + "] " + (s.model ?? "default") +
-          " outcome=" + (s.outcome ?? "running") +
-          " tokens=" + s.input_tokens + "/" + s.output_tokens +
-          " cost=$" + s.cost.toFixed(4),
-      );
-    }
-  }
-
-  if (node.handoff_path && existsSync(node.handoff_path)) {
-    lines.push("", "--- Handoff (" + node.handoff_path + ") ---", readFileSync(node.handoff_path, "utf8").trim());
-  }
-  if (node.verdict_path && existsSync(node.verdict_path)) {
-    lines.push("", "--- Verdict (" + node.verdict_path + ") ---", readFileSync(node.verdict_path, "utf8").trim());
-  }
-
-  process.stdout.write(lines.join("\n") + "\n");
 }
 
 function main(): void {
-  const args = parseArgs(process.argv.slice(2));
-  if (args.booleans.has("help") || args.positionals.length === 0) {
-    process.stdout.write(usage() + "\n");
-    return;
+  // Firm access control (§3.6): subagents may never invoke the Graph CLI.
+  if (process.env.PI_SUBAGENT_TASK) {
+    process.stderr.write("error: graph CLI is forbidden inside a subagent (PI_SUBAGENT_TASK is set)\n");
+    process.exit(2);
   }
 
-  const cmd = args.positionals[0];
-  const graphDir = resolveGraphDir(args.values["graph"]);
-  if (!existsSync(join(graphDir, "graph.db"))) {
-    throw new Error("graph database not found at " + join(graphDir, "graph.db"));
+  const parsed = parseArgs(process.argv.slice(2));
+  if (!parsed.command) {
+    die(
+      "usage: cli.ts <graph-dir> <apply|validate|show|render|update-node|remediate|escalate> [args...]",
+    );
   }
+
+  const graphDir = resolveGraphDir(parsed.graphDir);
   const store = open(graphDir);
+
   try {
-    switch (cmd) {
-      case "apply":
-        cmdApply(store, args);
+    switch (parsed.command) {
+      case "apply": {
+        const source = parsed.positionals[0];
+        if (!source) die("apply requires a JSON file path or '-' for stdin");
+        const raw = readJsonInput(source) as GraphDraft;
+        if (!raw || typeof raw !== "object" || !Array.isArray(raw.nodes)) {
+          die("draft JSON must be an object with a 'nodes' array");
+        }
+        const known = discoverAgentNames();
+        const check = checkDag(raw.nodes, { knownAgents: known, settings: raw.settings });
+        if (!check.ok) {
+          for (const e of check.errors) process.stderr.write(e + "\n");
+          process.exit(1);
+        }
+        applyGraph(store, raw);
+        process.stdout.write(renderAscii(load(store)) + "\n");
         break;
-      case "remediate":
-        cmdRemediate(store, args);
+      }
+
+      case "validate": {
+        const snap = load(store);
+        const known = discoverAgentNames();
+        const check = checkDag(snap.nodes, {
+          knownAgents: known,
+          settings: {
+            max_parallel: snap.meta.max_parallel,
+            max_rework_depth: snap.meta.max_rework_depth,
+            node_timeout_min: snap.meta.node_timeout_min,
+          },
+        });
+        if (!check.ok) {
+          for (const e of check.errors) process.stderr.write(e + "\n");
+          process.exit(1);
+        }
+        process.stdout.write("OK (" + snap.nodes.filter((n) => !n.remediated_by).length + " active nodes, terminal: " + check.terminalNodeId + ")\n");
         break;
-      case "escalate":
-        cmdEscalate(store, args);
+      }
+
+      case "show":
+      case "inspect": {
+        const nodeId = parsed.positionals[0];
+        if (nodeId) {
+          const node = loadNode(store, nodeId);
+          if (!node) die("node \"" + nodeId + "\" not found");
+          process.stdout.write(JSON.stringify(node, null, 2) + "\n");
+        } else {
+          const snap = load(store);
+          process.stdout.write(JSON.stringify(snap, null, 2) + "\n");
+        }
         break;
-      case "update-node":
-        cmdUpdateNode(store, args);
+      }
+
+      case "render":
+      case "status": {
+        const snap = load(store);
+        if (parsed.flags.json) {
+          process.stdout.write(JSON.stringify(snap, null, 2) + "\n");
+        } else if (parsed.flags.mermaid) {
+          process.stdout.write(renderMermaid(snap));
+        } else {
+          process.stdout.write(renderAscii(snap) + "\n");
+        }
         break;
-      case "status":
-        cmdStatus(store, args);
+      }
+
+      case "update-node": {
+        const nodeId = parsed.positionals[0];
+        if (!nodeId) die("update-node requires <node-id>");
+        const existing = loadNode(store, nodeId);
+        if (!existing) die("node \"" + nodeId + "\" not found");
+        if (existing.state !== "WAITING") {
+          die("update-node only allowed on WAITING nodes (node \"" + nodeId + "\" is " + existing.state + ")");
+        }
+
+        const patch: NodePatch = {};
+        const jsonFile = parsed.positionals[1];
+        if (jsonFile) {
+          const obj = readJsonInput(jsonFile) as Record<string, unknown>;
+          if (typeof obj.task_description === "string") patch.task_description = obj.task_description;
+          if (typeof obj.definition_of_done === "string") patch.definition_of_done = obj.definition_of_done;
+          if (typeof obj.work_agent === "string") patch.work_agent = obj.work_agent;
+          if (typeof obj.validator_agent === "string") patch.validator_agent = obj.validator_agent;
+          if (typeof obj.work_model === "string" || obj.work_model === null) patch.work_model = obj.work_model;
+          if (typeof obj.validator_model === "string" || obj.validator_model === null) {
+            patch.validator_model = obj.validator_model;
+          }
+        }
+
+        const taskFile = strFlag(parsed.flags, "task-file");
+        const taskStr = strFlag(parsed.flags, "task");
+        const dodFile = strFlag(parsed.flags, "dod-file");
+        const dodStr = strFlag(parsed.flags, "dod");
+        const workAgent = strFlag(parsed.flags, "work-agent");
+        const valAgent = strFlag(parsed.flags, "validator-agent");
+        const workModel = strFlag(parsed.flags, "work-model");
+        const valModel = strFlag(parsed.flags, "validator-model");
+
+        if (taskFile) patch.task_description = readTextFile(taskFile);
+        else if (taskStr) patch.task_description = taskStr;
+        if (dodFile) patch.definition_of_done = readTextFile(dodFile);
+        else if (dodStr) patch.definition_of_done = dodStr;
+        if (workAgent) patch.work_agent = workAgent;
+        if (valAgent) patch.validator_agent = valAgent;
+        if (workModel) patch.work_model = workModel;
+        if (valModel) patch.validator_model = valModel;
+
+        if (Object.keys(patch).length === 0) {
+          die("update-node requires a JSON patch file or at least one field flag");
+        }
+        const known = discoverAgentNames();
+        assertAgentKnown("work_agent", patch.work_agent, known);
+        assertAgentKnown("validator_agent", patch.validator_agent, known);
+
+        patchNode(store, nodeId, patch);
+        const updated = loadNode(store, nodeId);
+        process.stdout.write(JSON.stringify(updated, null, 2) + "\n");
         break;
-      case "inspect":
-        cmdInspect(store, args);
+      }
+
+      case "remediate": {
+        const failedId = parsed.positionals[0];
+        if (!failedId) die("remediate requires <failed-node-id>");
+
+        let spec: RemediationSpec;
+        const jsonFile = parsed.positionals[1];
+        if (jsonFile) {
+          const obj = readJsonInput(jsonFile) as Partial<RemediationSpec>;
+          if (!obj || typeof obj !== "object") die("remediate file must be a JSON object");
+          if (!obj.id || !obj.task_description || !obj.definition_of_done) {
+            die("remediate JSON must contain id, task_description, and definition_of_done");
+          }
+          spec = {
+            id: obj.id,
+            task_description: obj.task_description,
+            definition_of_done: obj.definition_of_done,
+            work_agent: obj.work_agent,
+            validator_agent: obj.validator_agent,
+            work_model: obj.work_model,
+            validator_model: obj.validator_model,
+          };
+        } else {
+          const newId = strFlag(parsed.flags, "id");
+          const taskFile = strFlag(parsed.flags, "task-file");
+          const taskStr = strFlag(parsed.flags, "task");
+          const dodFile = strFlag(parsed.flags, "dod-file");
+          const dodStr = strFlag(parsed.flags, "dod");
+          if (!newId) die("remediate requires a JSON file or --id <new-node-id>");
+          const task = taskFile ? readTextFile(taskFile) : taskStr;
+          const dod = dodFile ? readTextFile(dodFile) : dodStr;
+          if (!task) die("remediate requires --task-file or --task");
+          if (!dod) die("remediate requires --dod-file or --dod");
+          spec = {
+            id: newId,
+            task_description: task,
+            definition_of_done: dod,
+            work_agent: strFlag(parsed.flags, "work-agent"),
+            validator_agent: strFlag(parsed.flags, "validator-agent"),
+            work_model: strFlag(parsed.flags, "work-model"),
+            validator_model: strFlag(parsed.flags, "validator-model"),
+          };
+        }
+
+        if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(spec.id) || spec.id === "result") {
+          die("invalid remediation node id \"" + spec.id + "\"");
+        }
+        const known = discoverAgentNames();
+        assertAgentKnown("work_agent", spec.work_agent, known);
+        assertAgentKnown("validator_agent", spec.validator_agent, known);
+
+        const failureClass = strFlag(parsed.flags, "class") as FailureClass | undefined;
+        if (failureClass && failureClass !== "implementation" && failureClass !== "spec") {
+          die("--class must be 'implementation' or 'spec'");
+        }
+        const human = parsed.flags.human === true;
+
+        remediate(store, failedId, spec, {
+          failureClass: failureClass ?? "implementation",
+          human,
+        });
+        process.stdout.write(renderAscii(load(store)) + "\n");
         break;
+      }
+
+      case "escalate": {
+        const nodeId = parsed.positionals[0];
+        if (!nodeId) die("escalate requires <node-id>");
+        const failureClass = strFlag(parsed.flags, "class") as FailureClass | undefined;
+        const reason = strFlag(parsed.flags, "reason");
+        if (failureClass !== "implementation" && failureClass !== "spec") {
+          die("escalate requires --class implementation|spec");
+        }
+        if (!reason || !reason.trim()) {
+          die("escalate requires --reason <text>");
+        }
+        escalate(store, nodeId, { failureClass, reason });
+        process.stdout.write(renderAscii(load(store)) + "\n");
+        break;
+      }
+
       default:
-        throw new Error("unknown command: " + cmd + "\n\n" + usage());
+        die("unknown command \"" + parsed.command + "\"");
     }
+  } catch (err) {
+    die(err instanceof Error ? err.message : String(err));
   } finally {
     store.close();
   }
 }
 
-try {
-  main();
-} catch (err) {
-  process.stderr.write("error: " + (err instanceof Error ? err.message : String(err)) + "\n");
-  process.exit(1);
-}
+main();

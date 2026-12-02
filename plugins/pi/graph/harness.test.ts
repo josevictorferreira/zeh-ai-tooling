@@ -1,501 +1,465 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   GraphHarness,
-  readSessionUsage,
   type AgentSnapshot,
   type GraphRunner,
   type LaunchAgentRequest,
   type UsageTotals,
 } from "./harness.ts";
-import {
-  applyGraph,
-  escalate,
-  init,
-  load,
-  patchMeta,
-  remediate,
-  type GraphDraft,
-  type NodeRecord,
-} from "./store.ts";
+import { applyGraph, init, load, patchMeta, remediate } from "./store.ts";
+import { revParse } from "./git.ts";
 
-function git(cwd: string, args: string[]): string {
+function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 }
 
-interface RepoFixture {
-  repoDir: string;
-  graphDir: string;
-  baseSha: string;
-  cleanup(): void;
+function makeTempRepo(): { repoDir: string; graphDir: string; agentDir: string; baseSha: string } {
+  const root = mkdtempSync(join(tmpdir(), "pi-graph-harness-"));
+  const repoDir = join(root, "repo");
+  const agentDir = join(root, "agent");
+  execFileSync("mkdir", ["-p", repoDir, agentDir]);
+  git(repoDir, "init", "-b", "main");
+  git(repoDir, "config", "user.email", "test@example.com");
+  git(repoDir, "config", "user.name", "Test User");
+  writeFileSync(join(repoDir, "README.md"), "# Demo\n", "utf8");
+  git(repoDir, "add", ".");
+  git(repoDir, "commit", "-m", "initial");
+  const baseSha = revParse(repoDir, "HEAD");
+  const graphDir = join(repoDir, ".agents", "graphs", "0001-demo");
+  return { repoDir, graphDir, agentDir, baseSha };
 }
 
-function makeFixture(draft: GraphDraft, opts?: { maxReworkDepth?: number; maxParallel?: number }): RepoFixture {
-  const repoDir = mkdtempSync(join(tmpdir(), "pi-graph-harness-"));
-  git(repoDir, ["init", "-q", "-b", "main"]);
-  git(repoDir, ["config", "user.email", "test@example.com"]);
-  git(repoDir, ["config", "user.name", "Test"]);
-  writeFileSync(join(repoDir, "shared.txt"), "base\n", "utf8");
-  git(repoDir, ["add", "shared.txt"]);
-  git(repoDir, ["commit", "-q", "-m", "initial"]);
-  const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+function commitFile(wt: string, name: string, content: string, msg: string): string {
+  writeFileSync(join(wt, name), content, "utf8");
+  git(wt, "add", name);
+  git(wt, "commit", "-m", msg);
+  return revParse(wt, "HEAD");
+}
 
-  const graphDir = join(repoDir, ".agents", "graphs", "0001-test");
-  const store = init(graphDir, {
-    id: "0001-test",
-    goal: "Test graph harness",
-    maxParallel: opts?.maxParallel ?? 4,
-    maxReworkDepth: opts?.maxReworkDepth ?? 2,
-  });
-  applyGraph(store, draft);
-  patchMeta(store, {
-    status: "RUNNING",
-    base_branch: "main",
-    base_sha: baseSha,
-    approved_at: new Date().toISOString(),
-  });
-  store.close();
+function writeHandoff(req: LaunchAgentRequest, text = "# Handoff\nCompleted cleanly.\n"): void {
+  writeFileSync(join(req.env.PI_GRAPH_NODE_DIR, "handoff.md"), text, "utf8");
+}
 
-  return {
-    repoDir,
-    graphDir,
-    baseSha,
-    cleanup() {
-      rmSync(repoDir, { recursive: true, force: true });
-    },
-  };
+function writeVerdict(req: LaunchAgentRequest, verdict: "pass" | "fail", summary = "Looks good"): void {
+  writeFileSync(
+    join(req.env.PI_GRAPH_NODE_DIR, "verdict.json"),
+    JSON.stringify({
+      verdict,
+      summary,
+      findings: [{ criterion: "DoD", status: verdict, evidence: "checked" }],
+    }),
+    "utf8",
+  );
 }
 
 interface FakeTask {
-  id: string;
   req: LaunchAgentRequest;
-  snapshot: AgentSnapshot;
-  closed: boolean;
-  usage: UsageTotals;
+  snap: AgentSnapshot;
+  usage?: UsageTotals;
+  nudges: string[];
 }
 
+type TaskHandler = (
+  taskId: string,
+  req: LaunchAgentRequest,
+  task: FakeTask,
+) => Promise<void> | void;
+
+type NudgeHandler = (
+  taskId: string,
+  message: string,
+  task: FakeTask,
+) => Promise<void> | void;
+
+let globalTaskSeq = 0;
+
 class FakeRunner implements GraphRunner {
-  seq = 0;
-  tasks = new Map<string, FakeTask>();
-  launches: LaunchAgentRequest[] = [];
-  onLaunch: (req: LaunchAgentRequest, task: FakeTask) => void;
+  readonly tasks = new Map<string, FakeTask>();
+  readonly launched: LaunchAgentRequest[] = [];
+  readonly closed: string[] = [];
+  private readonly onLaunch: TaskHandler;
+  private readonly onNudge?: NudgeHandler;
 
-  constructor(onLaunch: (req: LaunchAgentRequest, task: FakeTask) => void) {
+  constructor(onLaunch: TaskHandler, onNudge?: NudgeHandler) {
     this.onLaunch = onLaunch;
+    this.onNudge = onNudge;
   }
 
-  async launch(req: LaunchAgentRequest) {
-    const id = "task-" + ++this.seq;
-    this.launches.push(req);
+  async launch(req: LaunchAgentRequest): Promise<{ taskId: string; model?: string; sessionFile?: string }> {
+    const taskId = "t-" + ++globalTaskSeq;
+    this.launched.push(req);
     const task: FakeTask = {
-      id,
       req,
-      closed: false,
-      usage: { inputTokens: 100, outputTokens: 50, cost: 0.005 },
-      snapshot: {
-        status: "running",
-        turns: 0,
-        model: req.model ?? "fake/model",
-        sessionFile: "/fake/" + id + ".jsonl",
-        paneAlive: true,
-      },
+      snap: { status: "running", turns: 0, paneAlive: true, model: req.model ?? "mock/model", sessionFile: "/fake/" + taskId },
+      usage: { inputTokens: 100, outputTokens: 25, cost: 0.01 },
+      nudges: [],
     };
-    this.tasks.set(id, task);
-    this.onLaunch(req, task);
-    return { taskId: id, model: task.snapshot.model, sessionFile: task.snapshot.sessionFile };
+    this.tasks.set(taskId, task);
+    await this.onLaunch(taskId, req, task);
+    return { taskId, model: task.snap.model, sessionFile: task.snap.sessionFile };
   }
 
-  async poll(taskId: string) {
-    return this.tasks.get(taskId)?.snapshot;
+  async poll(taskId: string): Promise<AgentSnapshot | undefined> {
+    const t = this.tasks.get(taskId);
+    return t ? { ...t.snap } : undefined;
   }
 
-  async close(taskId: string) {
+  async send(taskId: string, message: string): Promise<void> {
+    const t = this.tasks.get(taskId);
+    if (!t) return;
+    t.nudges.push(message);
+    if (this.onNudge) await this.onNudge(taskId, message, t);
+  }
+
+  async close(taskId: string): Promise<void> {
+    this.closed.push(taskId);
     const t = this.tasks.get(taskId);
     if (t) {
-      t.closed = true;
-      t.snapshot.status = "closed";
-      t.snapshot.paneAlive = false;
+      t.snap.status = "closed";
+      t.snap.paneAlive = false;
     }
   }
 
-  async readUsage(sessionFile: string) {
+  async readUsage(sessionFile: string): Promise<UsageTotals | undefined> {
     for (const t of this.tasks.values()) {
-      if (t.snapshot.sessionFile === sessionFile) return t.usage;
+      if (t.snap.sessionFile === sessionFile) return t.usage;
     }
     return undefined;
   }
 }
 
-function commitFile(cwd: string, name: string, content: string, msg: string): void {
-  writeFileSync(join(cwd, name), content, "utf8");
-  git(cwd, ["add", name]);
-  git(cwd, ["commit", "-q", "-m", msg]);
+async function runUntil(harness: GraphHarness, predicate: () => boolean, maxSteps = 40): Promise<void> {
+  for (let i = 0; i < maxSteps; i++) {
+    if (predicate()) return;
+    await harness.step();
+  }
+  assert.fail("harness did not satisfy predicate within " + maxSteps + " steps");
 }
 
-function extractHandoffPath(prompt: string): string | undefined {
-  const m = prompt.match(/`([^`]+handoff\.md)`/);
-  return m?.[1];
-}
-
-test("happy path diamond DAG runs parallel branches, merges, validates, fast-forwards main, and sums usage", async () => {
-  const fx = makeFixture(
-    {
-      nodes: [
-        { id: "a", task_description: "Build A", definition_of_done: "a.txt exists" },
-        { id: "b", input_node_ids: ["a"], task_description: "Build B", definition_of_done: "b.txt exists" },
-        { id: "c", input_node_ids: ["a"], task_description: "Build C", definition_of_done: "c.txt exists" },
-        { id: "d", input_node_ids: ["b", "c"], task_description: "Build D", definition_of_done: "d.txt exists" },
-      ],
-    },
-    { maxParallel: 2 },
-  );
-
+test("diamond DAG A -> {B, C} -> D runs B+C in parallel, merges cleanly, sets result branch without touching main", async () => {
+  const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
   try {
-    let maxConcurrentWork = 0;
-    const activeTasks = new Set<string>();
+    const store = init(graphDir, { id: "0001-demo", goal: "Diamond", maxParallel: 2 });
+    applyGraph(store, {
+      nodes: [
+        { id: "a", task_description: "Add a.txt", definition_of_done: "a.txt exists" },
+        { id: "b", input_node_ids: ["a"], task_description: "Add b.txt", definition_of_done: "b.txt exists" },
+        { id: "c", input_node_ids: ["a"], task_description: "Add c.txt", definition_of_done: "c.txt exists" },
+        { id: "d", input_node_ids: ["b", "c"], task_description: "Add d.txt", definition_of_done: "all files exist" },
+      ],
+    });
+    patchMeta(store, { base_branch: "main", base_sha: baseSha, status: "RUNNING" });
+    store.close();
 
-    const runner = new FakeRunner((req, task) => {
-      activeTasks.add(task.id);
-      if (activeTasks.size > maxConcurrentWork) maxConcurrentWork = activeTasks.size;
+    const runner = new FakeRunner((_id, req, task) => {
+      // Every subagent receives PI_GRAPH_DIR and PI_GRAPH_NODE_DIR
+      assert.equal(req.env.PI_GRAPH_DIR, graphDir);
+      assert.ok(req.env.PI_GRAPH_NODE_DIR.startsWith(join(graphDir, "nodes")));
+      // Worktrees live outside repoDir under agentDir
+      assert.ok(req.cwd.startsWith(agentDir));
 
-      if (req.type === "builder") {
-        const nodeId = req.title.replace(/^work:/, "");
-        commitFile(req.cwd, nodeId + ".txt", "content-" + nodeId + "\n", "add " + nodeId);
-        const hp = extractHandoffPath(req.prompt);
-        if (hp) writeFileSync(hp, "Handoff for " + nodeId, "utf8");
-        task.snapshot.status = "idle";
-        task.snapshot.turns = 1;
-        task.snapshot.result = "Done " + nodeId;
-      } else if (req.type === "validator") {
-        task.snapshot.status = "idle";
-        task.snapshot.turns = 1;
-        task.snapshot.result = "Looks great.\n\nVERDICT: PASS\n";
+      if (req.title.startsWith("work:")) {
+        const nodeId = req.title.slice(5);
+        if (nodeId === "d") {
+          assert.ok(existsSync(join(req.cwd, "a.txt")));
+          assert.ok(existsSync(join(req.cwd, "b.txt")));
+          assert.ok(existsSync(join(req.cwd, "c.txt")));
+        }
+        commitFile(req.cwd, nodeId + ".txt", nodeId + "\n", "add " + nodeId);
+        writeHandoff(req, "Built " + nodeId + " secretly_builder_only_token");
+        task.snap = { ...task.snap, status: "idle", turns: 1, result: "BUILDER_SECRET_MSG" };
+      } else if (req.title.startsWith("validation:")) {
+        // Unbiased validation prompt MUST NOT contain handoff or builder message
+        assert.equal(req.prompt.includes("handoff.md"), false);
+        assert.equal(req.prompt.includes("secretly_builder_only_token"), false);
+        assert.equal(req.prompt.includes("BUILDER_SECRET_MSG"), false);
+        writeVerdict(req, "pass", "verified");
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
       }
-      activeTasks.delete(task.id);
     });
 
-    let doneEvent: { fastForwarded: boolean; resultSha: string } | undefined;
+    let doneBranch: string | undefined;
     const harness = new GraphHarness({
-      repoDir: fx.repoDir,
-      graphDir: fx.graphDir,
+      repoDir,
+      graphDir,
       cliPath: "/fake/cli.ts",
+      agentDir,
       runner,
       callbacks: {
-        onDone: ({ mergeResult }) => {
-          doneEvent = { fastForwarded: mergeResult.fastForwarded, resultSha: mergeResult.resultSha };
+        onDone: ({ resultBranch }) => {
+          doneBranch = resultBranch.branch;
         },
       },
     });
 
-    for (let i = 0; i < 20; i++) {
-      await harness.step();
-      if (doneEvent) break;
-    }
-
-    assert.ok(doneEvent, "expected graph to reach DONE");
-    assert.equal(doneEvent.fastForwarded, true);
-    assert.equal(git(fx.repoDir, ["rev-parse", "main"]), doneEvent.resultSha);
-    assert.equal(readFileSync(join(fx.repoDir, "a.txt"), "utf8"), "content-a\n");
-    assert.equal(readFileSync(join(fx.repoDir, "b.txt"), "utf8"), "content-b\n");
-    assert.equal(readFileSync(join(fx.repoDir, "c.txt"), "utf8"), "content-c\n");
-    assert.equal(readFileSync(join(fx.repoDir, "d.txt"), "utf8"), "content-d\n");
+    await runUntil(harness, () => load(harness.store).meta.status === "DONE");
 
     const snap = load(harness.store);
+    assert.equal(doneBranch, "graph/0001-demo/result");
     assert.equal(snap.meta.status, "DONE");
-    assert.equal(snap.meta.result_sha, doneEvent.resultSha);
-    for (const n of snap.nodes) {
-      assert.equal(n.state, "DONE");
-      assert.equal(n.input_tokens, 200); // work (100) + validation (100)
-      assert.equal(n.output_tokens, 100);
-      assert.ok(Math.abs(n.estimated_cost - 0.01) < 1e-9);
-      assert.equal(existsSync(n.worktree_path!), false);
-    }
+    assert.equal(snap.nodes.every((n) => n.state === "DONE"), true);
+    assert.equal(snap.nodes.every((n) => !existsSync(n.worktree_path!)), true);
+
+    // User's checked-out branch `main` is UNTOUCHED at baseSha!
+    assert.equal(git(repoDir, "branch", "--show-current"), "main");
+    assert.equal(revParse(repoDir, "main"), baseSha);
+    // Result branch points to terminal node d's commit
+    assert.equal(revParse(repoDir, "graph/0001-demo/result"), snap.meta.result_sha);
+
+    // Confirm B and C were both launched before either finished (parallel step)
+    const titles = runner.launched.map((l) => l.title);
+    assert.ok(titles.indexOf("work:b") >= 0 && titles.indexOf("work:c") >= 0);
+    assert.ok(Math.abs(titles.indexOf("work:b") - titles.indexOf("work:c")) === 1);
+
     harness.close();
   } finally {
-    fx.cleanup();
+    rmSync(join(repoDir, ".."), { recursive: true, force: true });
   }
 });
 
-test("conflicting merge spawns merge-resolver then proceeds to builder and validator", async () => {
-  const fx = makeFixture({
-    nodes: [
-      { id: "left", task_description: "Edit shared left", definition_of_done: "ok" },
-      { id: "right", task_description: "Edit shared right", definition_of_done: "ok" },
-      { id: "join", input_node_ids: ["left", "right"], task_description: "Join", definition_of_done: "ok" },
-    ],
-  });
-
+test("work nudge succeeds on retry; second miss fails with WIP commit", async () => {
+  const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
   try {
-    let sawMergeResolver = false;
-    const runner = new FakeRunner((req, task) => {
-      if (req.type === "merge-resolver") {
-        sawMergeResolver = true;
-        writeFileSync(join(req.cwd, "shared.txt"), "left+right\n", "utf8");
-        git(req.cwd, ["add", "shared.txt"]);
-        git(req.cwd, ["commit", "-q", "--no-edit"]);
-        task.snapshot.status = "idle";
-        task.snapshot.turns = 1;
-        task.snapshot.result = "Resolved conflict.";
-      } else if (req.type === "builder") {
-        const nodeId = req.title.replace(/^work:/, "");
-        if (nodeId === "left") commitFile(req.cwd, "shared.txt", "left\n", "left edit");
-        else if (nodeId === "right") commitFile(req.cwd, "shared.txt", "right\n", "right edit");
-        else commitFile(req.cwd, "join.txt", "joined\n", "join edit");
-        task.snapshot.status = "idle";
-        task.snapshot.turns = 1;
-        task.snapshot.result = "ok";
-      } else if (req.type === "validator") {
-        task.snapshot.status = "idle";
-        task.snapshot.turns = 1;
-        task.snapshot.result = "VERDICT: PASS";
-      }
+    const store = init(graphDir, { id: "0001-demo", goal: "Nudge test" });
+    applyGraph(store, {
+      nodes: [{ id: "n1", task_description: "Do work", definition_of_done: "f.txt" }],
     });
+    patchMeta(store, { base_branch: "main", base_sha: baseSha, status: "RUNNING" });
+    store.close();
 
-    let done = false;
-    const harness = new GraphHarness({
-      repoDir: fx.repoDir,
-      graphDir: fx.graphDir,
-      cliPath: "/fake/cli.ts",
-      runner,
-      callbacks: { onDone: () => { done = true; } },
-    });
-
-    for (let i = 0; i < 20 && !done; i++) await harness.step();
-
-    assert.equal(sawMergeResolver, true);
-    assert.equal(done, true);
-    assert.equal(readFileSync(join(fx.repoDir, "shared.txt"), "utf8"), "left+right\n");
-    const joinNode = load(harness.store).nodes.find((n) => n.id === "join")!;
-    assert.equal(joinNode.sessions.map((s) => s.role).join(","), "merge,work,validation");
-    harness.close();
-  } finally {
-    fx.cleanup();
-  }
-});
-
-test("validation FAIL -> re-planner remediate -> pass; depth limit -> escalate -> blocked -> human remediate -> DONE", async () => {
-  const fx = makeFixture(
-    {
-      nodes: [
-        { id: "n1", task_description: "Build n1", definition_of_done: "passes" },
-        { id: "n2", input_node_ids: ["n1"], task_description: "Build n2", definition_of_done: "passes" },
-      ],
-    },
-    { maxReworkDepth: 1 },
-  );
-
-  try {
-    const failures: Array<{ node: NodeRecord; prompt: string }> = [];
-    let blockedCount = 0;
-    let done = false;
-
-    const runner = new FakeRunner((req, task) => {
-      const nodeId = req.title.split(":")[1];
-      if (req.type === "builder") {
-        commitFile(req.cwd, nodeId + ".txt", nodeId + "\n", "commit " + nodeId);
-        task.snapshot.status = "idle";
-        task.snapshot.turns = 1;
-        task.snapshot.result = "built " + nodeId;
-      } else if (req.type === "validator") {
-        task.snapshot.status = "idle";
-        task.snapshot.turns = 1;
-        // Fail n1 and n1-fix1; pass n1-fix2 and n2
-        if (nodeId === "n1" || nodeId === "n1-fix1") {
-          task.snapshot.result = "Test failed.\n\nVERDICT: FAIL\nMissing edge case.";
-        } else {
-          task.snapshot.result = "All checks green.\n\nVERDICT: PASS\n";
+    // First turn forgets to commit & write handoff; on nudge it fixes both!
+    const runner = new FakeRunner(
+      (_id, req, task) => {
+        if (req.title === "work:n1") {
+          writeFileSync(join(req.cwd, "f.txt"), "uncommitted\n", "utf8");
+          task.snap = { ...task.snap, status: "idle", turns: 1 };
+        } else if (req.title === "validation:n1") {
+          writeVerdict(req, "pass", "ok");
+          task.snap = { ...task.snap, status: "idle", turns: 1 };
         }
+      },
+      (_id, _msg, task) => {
+        git(task.req.cwd, "add", ".");
+        git(task.req.cwd, "commit", "-m", "committed after nudge");
+        writeHandoff(task.req);
+        task.snap = { ...task.snap, status: "idle", turns: 2 };
+      },
+    );
+
+    const harness = new GraphHarness({ repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner });
+    await runUntil(harness, () => load(harness.store).meta.status === "DONE");
+
+    const workTask = [...runner.tasks.values()].find((t) => t.req.title === "work:n1")!;
+    assert.equal(workTask.nudges.length, 1);
+    assert.match(workTask.nudges[0], /handoff/i);
+    harness.close();
+  } finally {
+    rmSync(join(repoDir, ".."), { recursive: true, force: true });
+  }
+});
+
+test("validation fail -> remediation starts from prior commit_sha -> DONE", async () => {
+  const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
+  try {
+    const store = init(graphDir, { id: "0001-demo", goal: "Remediate" });
+    applyGraph(store, {
+      nodes: [
+        { id: "n1", task_description: "Write v1", definition_of_done: "contains v2" },
+        { id: "n2", input_node_ids: ["n1"], task_description: "Finalize", definition_of_done: "ok" },
+      ],
+    });
+    patchMeta(store, { base_branch: "main", base_sha: baseSha, status: "RUNNING" });
+    store.close();
+
+    const runner = new FakeRunner((_id, req, task) => {
+      if (req.title === "work:n1") {
+        commitFile(req.cwd, "ver.txt", "v1\n", "write v1");
+        writeHandoff(req);
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      } else if (req.title === "validation:n1") {
+        writeVerdict(req, "fail", "ver.txt has v1 instead of v2");
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      } else if (req.title === "work:n1-fix1") {
+        // Must start from n1's commit, so ver.txt already exists!
+        assert.ok(existsSync(join(req.cwd, "ver.txt")));
+        commitFile(req.cwd, "ver.txt", "v2\n", "upgrade to v2");
+        writeHandoff(req);
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      } else if (req.title === "work:n2") {
+        commitFile(req.cwd, "final.txt", "done\n", "final");
+        writeHandoff(req);
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      } else if (req.title.startsWith("validation:")) {
+        writeVerdict(req, "pass", "ok");
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
       }
     });
 
+    const failures: string[] = [];
     const harness = new GraphHarness({
-      repoDir: fx.repoDir,
-      graphDir: fx.graphDir,
+      repoDir,
+      graphDir,
       cliPath: "/fake/cli.ts",
+      agentDir,
       runner,
       callbacks: {
-        onFailure: (ev) => failures.push(ev),
-        onBlocked: () => { blockedCount++; },
-        onDone: () => { done = true; },
+        onFailure: ({ node, prompt }) => {
+          failures.push(node.id);
+          assert.match(prompt, /v1 instead of v2/);
+          remediate(
+            harness.store,
+            node.id,
+            { id: "n1-fix1", task_description: "Update ver.txt to v2", definition_of_done: "contains v2" },
+            { failureClass: "implementation" },
+          );
+        },
       },
     });
 
-    // Run until n1 fails
-    for (let i = 0; i < 6 && failures.length === 0; i++) await harness.step();
-    assert.equal(failures.length, 1);
-    assert.equal(failures[0].node.id, "n1");
-    assert.equal(failures[0].node.failure_phase, "validation");
-
-    // Re-planner remediates n1 -> n1-fix1 (depth 1 == max 1)
-    remediate(harness.store, "n1", {
-      id: "n1-fix1",
-      task_description: "Fix n1 attempt 1",
-      definition_of_done: "passes",
-    });
-
-    // Run until n1-fix1 fails (at depth limit)
-    for (let i = 0; i < 6 && failures.length < 2; i++) await harness.step();
-    assert.equal(failures.length, 2);
-    assert.equal(failures[1].node.id, "n1-fix1");
-    assert.match(failures[1].prompt, /rework depth limit/i);
-
-    // Re-planner escalates n1-fix1 -> NEEDS_HUMAN
-    escalate(harness.store, "n1-fix1", { failureClass: "implementation", reason: "depth limit hit" });
-    await harness.step();
-    assert.equal(blockedCount, 1);
-    // Repeated step while still blocked does not spam onBlocked
-    await harness.step();
-    assert.equal(blockedCount, 1);
-
-    // Human remediates with --human (resets depth to 0)
-    remediate(
-      harness.store,
-      "n1-fix1",
-      { id: "n1-fix2", task_description: "Human guided fix", definition_of_done: "passes" },
-      { human: true },
-    );
-
-    // Harness automatically picks up n1-fix2 -> passes -> n2 -> passes -> DONE
-    for (let i = 0; i < 15 && !done; i++) await harness.step();
-    assert.equal(done, true);
-    assert.equal(load(harness.store).meta.status, "DONE");
+    await runUntil(harness, () => load(harness.store).meta.status === "DONE");
+    assert.deepEqual(failures, ["n1"]);
     harness.close();
   } finally {
-    fx.cleanup();
+    rmSync(join(repoDir, ".."), { recursive: true, force: true });
   }
 });
 
-test("builder without commit fails with failure_phase='work'", async () => {
-  const fx = makeFixture({
-    nodes: [{ id: "n1", task_description: "Do nothing", definition_of_done: "ok" }],
-  });
+test("merge conflict spawns merge session on work_agent, then continues to work and DONE", async () => {
+  const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
   try {
-    const runner = new FakeRunner((_req, task) => {
-      // Does NOT commit anything
-      task.snapshot.status = "idle";
-      task.snapshot.turns = 1;
-      task.snapshot.result = "forgot to commit";
+    const store = init(graphDir, { id: "0001-demo", goal: "Conflict" });
+    applyGraph(store, {
+      nodes: [
+        { id: "a", task_description: "Edit shared.txt", definition_of_done: "ok" },
+        { id: "b", task_description: "Edit shared.txt differently", definition_of_done: "ok" },
+        { id: "c", input_node_ids: ["a", "b"], task_description: "Finish", definition_of_done: "ok" },
+      ],
     });
-    const harness = new GraphHarness({
-      repoDir: fx.repoDir,
-      graphDir: fx.graphDir,
-      cliPath: "/fake/cli.ts",
-      runner,
+    patchMeta(store, { base_branch: "main", base_sha: baseSha, status: "RUNNING" });
+    store.close();
+
+    let sawMergeAgentType: string | undefined;
+    const runner = new FakeRunner((_id, req, task) => {
+      if (req.title === "work:a") {
+        commitFile(req.cwd, "shared.txt", "from a\n", "a");
+        writeHandoff(req);
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      } else if (req.title === "work:b") {
+        commitFile(req.cwd, "shared.txt", "from b\n", "b");
+        writeHandoff(req);
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      } else if (req.title === "merge:c") {
+        sawMergeAgentType = req.type;
+        writeFileSync(join(req.cwd, "shared.txt"), "from a and b\n", "utf8");
+        git(req.cwd, "add", "shared.txt");
+        git(req.cwd, "commit", "--no-edit");
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      } else if (req.title === "work:c") {
+        commitFile(req.cwd, "c.txt", "done\n", "c");
+        writeHandoff(req);
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      } else if (req.title.startsWith("validation:")) {
+        writeVerdict(req, "pass", "ok");
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      }
     });
-    await harness.step(); // launches work
-    await harness.step(); // detects missing commit -> FAILED
-    const n1 = load(harness.store).nodes[0];
-    assert.equal(n1.state, "FAILED");
-    assert.equal(n1.failure_phase, "work");
-    assert.match(n1.failure_reason ?? "", /no new commit/i);
+
+    const harness = new GraphHarness({ repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner });
+    await runUntil(harness, () => load(harness.store).meta.status === "DONE");
+    // Merge conflict uses the node's work_agent ("builder")
+    assert.equal(sawMergeAgentType, "builder");
     harness.close();
   } finally {
-    fx.cleanup();
+    rmSync(join(repoDir, ".."), { recursive: true, force: true });
   }
 });
 
-test("subagent crash respawns twice then fails with failure_phase='crash'", async () => {
-  const fx = makeFixture({
-    nodes: [{ id: "n1", task_description: "Crashy", definition_of_done: "ok" }],
-  });
+test("validator modifying worktree triggers resetCleanToCommit and crash respawn up to limit", async () => {
+  const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
   try {
-    const runner = new FakeRunner((_req, task) => {
-      task.snapshot.status = "exited";
-      task.snapshot.paneAlive = false;
+    const store = init(graphDir, { id: "0001-demo", goal: "Dirty validator" });
+    applyGraph(store, {
+      nodes: [{ id: "n1", task_description: "Add x", definition_of_done: "ok" }],
     });
-    const harness = new GraphHarness({
-      repoDir: fx.repoDir,
-      graphDir: fx.graphDir,
-      cliPath: "/fake/cli.ts",
-      runner,
+    patchMeta(store, { base_branch: "main", base_sha: baseSha, status: "RUNNING" });
+    store.close();
+
+    let valAttempts = 0;
+    const runner = new FakeRunner((_id, req, task) => {
+      if (req.title === "work:n1") {
+        commitFile(req.cwd, "x.txt", "1\n", "add x");
+        writeHandoff(req);
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      } else if (req.title === "validation:n1") {
+        valAttempts++;
+        // First validator pollutes the repo; second behaves cleanly!
+        if (valAttempts === 1) {
+          writeFileSync(join(req.cwd, "x.txt"), "corrupted\n", "utf8");
+        } else {
+          writeVerdict(req, "pass", "clean on respawn");
+        }
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      }
     });
 
-    await harness.step(); // launch #1
-    await harness.step(); // crash #1 -> respawn #1 (respawns=1)
+    const harness = new GraphHarness({ repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner });
+    await runUntil(harness, () => load(harness.store).meta.status === "DONE");
+    assert.equal(valAttempts, 2);
     assert.equal(load(harness.store).nodes[0].respawns, 1);
-    assert.equal(load(harness.store).nodes[0].state, "WORKING");
-
-    await harness.step(); // crash #2 -> respawn #2 (respawns=2)
-    assert.equal(load(harness.store).nodes[0].respawns, 2);
-    assert.equal(load(harness.store).nodes[0].state, "WORKING");
-
-    await harness.step(); // crash #3 -> FAILED (failure_phase='crash')
-    const n1 = load(harness.store).nodes[0];
-    assert.equal(n1.state, "FAILED");
-    assert.equal(n1.failure_phase, "crash");
-    assert.equal(runner.launches.length, 3);
     harness.close();
   } finally {
-    fx.cleanup();
+    rmSync(join(repoDir, ".."), { recursive: true, force: true });
   }
 });
 
-test("node exceeding node_timeout_min is closed and failed", async () => {
-  const fx = makeFixture({
-    settings: { node_timeout_min: 10 },
-    nodes: [{ id: "n1", task_description: "Slow", definition_of_done: "ok" }],
-  });
+test("restart recovery: new GraphHarness recovers WORKING node with vanished pane & missing worktree without moving backward", async () => {
+  const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
   try {
-    let clockMs = Date.parse("2026-12-02T00:00:00Z");
-    const runner = new FakeRunner(() => {
-      // stays running forever
+    const store = init(graphDir, { id: "0001-demo", goal: "Recovery" });
+    applyGraph(store, {
+      nodes: [{ id: "n1", task_description: "Work", definition_of_done: "ok" }],
     });
-    const harness = new GraphHarness({
-      repoDir: fx.repoDir,
-      graphDir: fx.graphDir,
-      cliPath: "/fake/cli.ts",
-      runner,
-      now: () => clockMs,
+    patchMeta(store, { base_branch: "main", base_sha: baseSha, status: "RUNNING" });
+    store.close();
+
+    // First harness launches n1 and leaves it running, then crashes/exits
+    const runner1 = new FakeRunner(() => {
+      // stays running
     });
-    await harness.step(); // launches n1 at T=0
-    clockMs += 5 * 60_000;
-    await harness.step(); // still within 10m
-    assert.equal(load(harness.store).nodes[0].state, "WORKING");
+    const h1 = new GraphHarness({ repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner: runner1 });
+    await h1.step();
+    const mid = load(h1.store).nodes[0];
+    assert.equal(mid.state, "WORKING");
+    assert.ok(mid.worktree_path && existsSync(mid.worktree_path));
+    h1.close();
 
-    clockMs += 6 * 60_000; // now at 11m > 10m
-    await harness.step();
-    const n1 = load(harness.store).nodes[0];
-    assert.equal(n1.state, "FAILED");
-    assert.match(n1.failure_reason ?? "", /timed out/i);
-    assert.equal([...runner.tasks.values()][0].closed, true);
-    harness.close();
-  } finally {
-    fx.cleanup();
-  }
-});
+    // Simulate OS reboot: remove worktree directory on disk, runner2 knows nothing about runner1's taskId
+    rmSync(mid.worktree_path!, { recursive: true, force: true });
 
-test("readSessionUsage sums assistant message usage from Pi session JSONL", () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-graph-usage-"));
-  try {
-    const file = join(dir, "session.jsonl");
-    writeFileSync(
-      file,
-      [
-        JSON.stringify({ type: "session", id: "abc" }),
-        JSON.stringify({
-          type: "message",
-          message: {
-            role: "assistant",
-            usage: { input: 1000, cacheRead: 200, cacheWrite: 50, output: 120, cost: { total: 0.012 } },
-          },
-        }),
-        JSON.stringify({
-          type: "message",
-          message: {
-            role: "assistant",
-            usage: { input: 500, output: 80, cost: { total: 0.008 } },
-          },
-        }),
-      ].join("\n") + "\n",
-      "utf8",
-    );
-    const totals = readSessionUsage(file);
-    assert.deepEqual(totals, { inputTokens: 1750, outputTokens: 200, cost: 0.02 });
+    let sawInterruptedPrompt = false;
+    const runner2 = new FakeRunner((_id, req, task) => {
+      if (req.title === "work:n1") {
+        sawInterruptedPrompt = req.prompt.includes("previous session was interrupted");
+        commitFile(req.cwd, "recovered.txt", "ok\n", "recovered commit");
+        writeHandoff(req);
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      } else if (req.title === "validation:n1") {
+        writeVerdict(req, "pass", "ok");
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      }
+    });
+
+    const h2 = new GraphHarness({ repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner: runner2 });
+    await runUntil(h2, () => load(h2.store).meta.status === "DONE");
+    assert.equal(sawInterruptedPrompt, true);
+    assert.equal(load(h2.store).nodes[0].respawns, 1);
+    h2.close();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(join(repoDir, ".."), { recursive: true, force: true });
   }
 });

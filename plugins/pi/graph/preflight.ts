@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 // Uses Node built-ins only so cli.ts can run directly under plain `node`.
 
 const BUILTIN_SUBAGENT_TYPES = ["explorer", "researcher", "worker", "oracle"] as const;
-const NODE_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
+const NODE_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
 export interface PreflightNode {
   id: string;
@@ -96,6 +96,8 @@ export function checkDag(
   for (const n of nodes) {
     if (!n.id || !NODE_ID_RE.test(n.id)) {
       errors.push("invalid node id \"" + n.id + "\": must match " + NODE_ID_RE.source);
+    } else if (n.id === "result") {
+      errors.push("node id \"result\" is reserved for the graph result branch");
     }
     if (byId.has(n.id)) {
       errors.push("duplicate node id \"" + n.id + "\"");

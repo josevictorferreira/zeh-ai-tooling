@@ -1,31 +1,36 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import {
   checkTreeAtCommit,
   createWorktree,
+  defaultAgentDir,
   diffStat,
-  ffMergeResult,
   isAncestor,
-  isCleanWorktree,
   isMergeInProgress,
+  isMergeResolved,
   mergeInputs,
   removeWorktree,
+  resetCleanToCommit,
   revParse,
+  setResultBranch,
   unmergedFiles,
   verifyWorkCommit,
-  type FinalMergeResult,
+  wipCommitIfDirty,
   type MergeInputRef,
+  type ResultBranchInfo,
 } from "./git.ts";
 import {
   buildMergePrompt,
   buildReplannerPrompt,
   buildValidationPrompt,
   buildWorkPrompt,
-  parseVerdict,
+  parseVerdictJson,
   type PriorAttemptContext,
   type UpstreamHandoff,
+  type VerdictData,
 } from "./prompts.ts";
-import { renderMarkdown } from "./render.ts";
+import { renderMermaid } from "./render.ts";
+import { findTerminalNode, plan } from "./scheduler.ts";
 import {
   closeSession,
   insertSession,
@@ -42,13 +47,16 @@ import {
   type SessionRole,
   type Store,
 } from "./store.ts";
+import { readSessionUsage, type UsageTotals } from "./telemetry.ts";
 
-// Deterministic DAG scheduler and node lifecycle harness.
-// Drives worktree setup -> multi-input merge -> builder -> validator -> DONE/FAILED,
-// handles crash respawns, timeouts, re-planner notifications, and final FF merge.
+// Deterministic DAG scheduler and node lifecycle harness (§3.8, §3.9).
+// No Pi SDK imports — all side effects are injected via GraphRunner so
+// every state-machine path is unit-testable under plain `node --test`.
 
 const POLL_MS = 2_000;
 const MAX_RESPAWNS = 2;
+
+export type { UsageTotals };
 
 export interface LaunchAgentRequest {
   type: string;
@@ -57,6 +65,7 @@ export interface LaunchAgentRequest {
   cwd: string;
   model?: string;
   window: string;
+  env: Record<string, string>;
 }
 
 export interface AgentSnapshot {
@@ -69,15 +78,10 @@ export interface AgentSnapshot {
   result?: string;
 }
 
-export interface UsageTotals {
-  inputTokens: number;
-  outputTokens: number;
-  cost: number;
-}
-
 export interface GraphRunner {
   launch(req: LaunchAgentRequest): Promise<{ taskId: string; model?: string; sessionFile?: string }>;
   poll(taskId: string): Promise<AgentSnapshot | undefined>;
+  send(taskId: string, message: string): Promise<void>;
   close(taskId: string): Promise<void>;
   readUsage?(sessionFile: string): Promise<UsageTotals | undefined>;
 }
@@ -85,61 +89,21 @@ export interface GraphRunner {
 export interface HarnessCallbacks {
   onSnapshot?(snap: GraphSnapshot): void;
   onFailure?(event: { node: NodeRecord; prompt: string }): void;
-  onBlocked?(snap: GraphSnapshot): void;
-  onDone?(event: { snap: GraphSnapshot; mergeResult: FinalMergeResult }): void;
-  onLog?(message: string): void;
+  onStalled?(snap: GraphSnapshot): void;
+  onDone?(event: { snap: GraphSnapshot; resultBranch: ResultBranchInfo }): void;
+  onNotify?(text: string, level: "info" | "warning" | "error"): void;
 }
 
 export interface HarnessOptions {
   repoDir: string;
   graphDir: string;
   cliPath: string;
+  nodeBin?: string;
+  agentDir?: string;
   runner: GraphRunner;
   callbacks?: HarnessCallbacks;
   pollMs?: number;
   now?: () => number;
-}
-
-export function readSessionUsage(sessionFile: string): UsageTotals | undefined {
-  if (!sessionFile || !existsSync(sessionFile)) return undefined;
-  let raw: string;
-  try {
-    raw = readFileSync(sessionFile, "utf8");
-  } catch {
-    return undefined;
-  }
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cost = 0;
-  let found = false;
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      const entry = JSON.parse(line) as {
-        type?: string;
-        message?: {
-          role?: string;
-          usage?: {
-            input?: number;
-            cacheRead?: number;
-            cacheWrite?: number;
-            output?: number;
-            cost?: { total?: number };
-          };
-        };
-      };
-      if (entry.type === "message" && entry.message?.role === "assistant" && entry.message.usage) {
-        const u = entry.message.usage;
-        inputTokens += (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
-        outputTokens += u.output ?? 0;
-        cost += u.cost?.total ?? 0;
-        found = true;
-      }
-    } catch {
-      // skip malformed or partially written line
-    }
-  }
-  return found ? { inputTokens, outputTokens, cost } : undefined;
 }
 
 function readOptionalFile(path: string | null | undefined): string | undefined {
@@ -156,6 +120,8 @@ export class GraphHarness {
   readonly repoDir: string;
   readonly graphDir: string;
   readonly cliPath: string;
+  readonly nodeBin: string;
+  readonly agentDir: string;
   readonly store: Store;
   private readonly runner: GraphRunner;
   private readonly callbacks: HarnessCallbacks;
@@ -166,12 +132,17 @@ export class GraphHarness {
   private stepping = false;
   private stopped = false;
   private notifiedFailures = new Set<string>();
-  private lastBlockedSig: string | undefined;
+  private lastMessages = new Map<string, string>();
+  private nudgedSessions = new Set<string>();
+  private handledTurns = new Map<string, number>();
+  private lastStalledSig: string | undefined;
 
   constructor(opts: HarnessOptions) {
     this.repoDir = opts.repoDir;
     this.graphDir = opts.graphDir;
     this.cliPath = opts.cliPath;
+    this.nodeBin = opts.nodeBin ?? process.execPath;
+    this.agentDir = opts.agentDir ?? defaultAgentDir();
     this.runner = opts.runner;
     this.callbacks = opts.callbacks ?? {};
     this.pollMs = opts.pollMs ?? POLL_MS;
@@ -187,9 +158,17 @@ export class GraphHarness {
     return "graph-" + graphId;
   }
 
-  private writePlan(): void {
+  private nodeDir(nodeId: string): string {
+    return join(this.graphDir, "nodes", nodeId);
+  }
+
+  private syncOutputs(): void {
     const snap = load(this.store);
-    writeFileSync(join(this.graphDir, "plan.md"), renderMarkdown(snap), "utf8");
+    try {
+      writeFileSync(join(this.graphDir, "graph.mmd"), renderMermaid(snap), "utf8");
+    } catch {
+      // non-fatal
+    }
     this.callbacks.onSnapshot?.(snap);
   }
 
@@ -223,7 +202,8 @@ export class GraphHarness {
     this.store.close();
   }
 
-  async cancel(): Promise<void> {
+  /** Stop loop and close node panes while leaving graph state resumable (§3.3 /graph-stop). */
+  async stopAndClosePanes(): Promise<void> {
     this.stop();
     const snap = load(this.store);
     for (const n of snap.nodes) {
@@ -233,22 +213,10 @@ export class GraphHarness {
         } catch {
           // ignore
         }
-        try {
-          closeSession(this.store, n.active_session_id, {
-            ended_at: this.nowIso(),
-            outcome: "cancelled",
-          });
-        } catch {
-          // ignore
-        }
-        patchNode(this.store, n.id, { active_session_id: null });
-      }
-      if (n.worktree_path && existsSync(n.worktree_path)) {
-        removeWorktree(this.repoDir, n.worktree_path);
       }
     }
     patchMeta(this.store, { harness_pid: null });
-    this.writePlan();
+    this.syncOutputs();
   }
 
   async step(): Promise<void> {
@@ -270,24 +238,19 @@ export class GraphHarness {
         if (changed) mutated = true;
       }
 
-      // 2. Dispatch ready WAITING nodes up to max_parallel
+      // 2. Plan & dispatch ready WAITING nodes up to max_parallel
       snap = load(this.store);
-      const byId = new Map(snap.nodes.map((n) => [n.id, n]));
-      let inFlight = snap.nodes.filter((n) => n.state === "WORKING" || n.state === "VALIDATING").length;
-      const ready = snap.nodes.filter(
-        (n) =>
-          n.state === "WAITING" &&
-          n.input_node_ids.every((inp) => byId.get(inp)?.state === "DONE"),
-      );
+      const activeCount = snap.nodes.filter((n) => n.state === "WORKING" || n.state === "VALIDATING").length;
+      const schedule = plan(snap.meta, snap.nodes, activeCount);
 
-      for (const node of ready) {
-        if (inFlight >= snap.meta.max_parallel) break;
-        const launched = await this.startNode(node, snap);
+      for (const node of schedule.launch) {
+        const full = loadNode(this.store, node.id);
+        if (!full || full.state !== "WAITING") continue;
+        await this.startNode(full, snap);
         mutated = true;
-        if (launched) inFlight++;
       }
 
-      // 3. Emit re-planner notifications for any unnotified, un-remediated FAILED nodes
+      // 3. Emit failure reports for unnotified, un-remediated FAILED nodes
       snap = load(this.store);
       for (const node of snap.nodes) {
         if (node.state === "FAILED" && !node.remediated_by && !this.notifiedFailures.has(node.id)) {
@@ -296,55 +259,42 @@ export class GraphHarness {
         }
       }
 
-      // 4. Check completion or blocked state
+      // 4. Recompute completion / stall state
       snap = load(this.store);
-      const active = snap.nodes.filter((n) => !n.remediated_by);
-      const allDone = active.length > 0 && active.every((n) => n.state === "DONE");
+      const postActiveCount = snap.nodes.filter((n) => n.state === "WORKING" || n.state === "VALIDATING").length;
+      const post = plan(snap.meta, snap.nodes, postActiveCount);
 
-      if (allDone) {
-        const consumed = new Set<string>();
-        for (const n of active) {
-          for (const inp of n.input_node_ids) consumed.add(inp);
-        }
-        const terminal = active.find((n) => !consumed.has(n.id)) ?? active[active.length - 1];
-        const mergeResult = ffMergeResult(
-          this.repoDir,
-          snap.meta.id,
-          snap.meta.base_branch!,
-          snap.meta.base_sha!,
-          terminal.commit_sha!,
-        );
+      if (post.done) {
+        const terminal = findTerminalNode(snap.nodes);
+        const resultSha = terminal!.commit_sha!;
+        const resultBranch = setResultBranch(this.repoDir, snap.meta.id, resultSha);
         patchMeta(this.store, {
           status: "DONE",
-          result_sha: terminal.commit_sha!,
+          result_sha: resultSha,
           completed_at: this.nowIso(),
           harness_pid: null,
         });
-        this.writePlan();
+        this.syncOutputs();
         this.stop();
-        this.callbacks.onDone?.({ snap: load(this.store), mergeResult });
+        this.callbacks.onDone?.({ snap: load(this.store), resultBranch });
         return;
       }
 
-      if (mutated) this.writePlan();
+      if (mutated) this.syncOutputs();
 
-      const stillInFlight = active.some((n) => n.state === "WORKING" || n.state === "VALIDATING");
-      const hasReady = active.some(
-        (n) =>
-          n.state === "WAITING" &&
-          n.input_node_ids.every((inp) => snap.nodes.find((x) => x.id === inp)?.state === "DONE"),
-      );
-      const hasPendingFailed = active.some((n) => n.state === "FAILED");
-      const needsHuman = active.filter((n) => n.state === "NEEDS_HUMAN");
-
-      if (!stillInFlight && !hasReady && !hasPendingFailed && needsHuman.length > 0) {
-        const sig = needsHuman.map((n) => n.id).sort().join(",");
-        if (sig !== this.lastBlockedSig) {
-          this.lastBlockedSig = sig;
-          this.callbacks.onBlocked?.(snap);
+      const hasUnremediatedFailed = snap.nodes.some((n) => n.state === "FAILED" && !n.remediated_by);
+      if (post.stalled && !hasUnremediatedFailed) {
+        const blocking = snap.nodes
+          .filter((n) => !n.remediated_by && (n.state === "NEEDS_HUMAN" || n.state === "FAILED"))
+          .map((n) => n.id + ":" + n.state)
+          .sort()
+          .join(",");
+        if (blocking && blocking !== this.lastStalledSig) {
+          this.lastStalledSig = blocking;
+          this.callbacks.onStalled?.(snap);
         }
       } else {
-        this.lastBlockedSig = undefined;
+        this.lastStalledSig = undefined;
       }
     } finally {
       this.stepping = false;
@@ -364,17 +314,25 @@ export class GraphHarness {
     from: "WORKING" | "VALIDATING",
     phase: FailurePhase,
     reason: string,
-    extraPatch: { verdict_path?: string } = {},
+    opts?: { lastMessage?: string; commitWip?: boolean },
   ): Promise<void> {
+    if (opts?.lastMessage) {
+      this.lastMessages.set(node.id, opts.lastMessage);
+    }
+    let commitSha = node.commit_sha;
     if (node.worktree_path && existsSync(node.worktree_path)) {
+      if (opts?.commitWip) {
+        const wipSha = wipCommitIfDirty(node.worktree_path, node.id);
+        if (wipSha) commitSha = wipSha;
+      }
       removeWorktree(this.repoDir, node.worktree_path);
     }
     transition(this.store, node.id, from, "FAILED", {
       failure_phase: phase,
       failure_reason: reason,
+      commit_sha: commitSha ?? null,
       active_session_id: null,
       completed_at: this.nowIso(),
-      ...extraPatch,
     });
   }
 
@@ -382,15 +340,15 @@ export class GraphHarness {
     const downstream = snap.nodes.filter(
       (n) => n.state === "WAITING" && !n.remediated_by && n.input_node_ids.includes(node.id),
     );
-    const stat =
-      node.start_sha && node.commit_sha ? diffStat(this.repoDir, node.start_sha, node.commit_sha) : undefined;
+    const verdictRaw = readOptionalFile(node.verdict_path);
+    const verdict: VerdictData | null = verdictRaw ? parseVerdictJson(verdictRaw) : null;
     const prompt = buildReplannerPrompt({
       graphDir: this.graphDir,
       cliPath: this.cliPath,
+      nodeBin: this.nodeBin,
       node,
-      verdictContent: readOptionalFile(node.verdict_path),
-      handoffContent: readOptionalFile(node.handoff_path),
-      diffStat: stat || undefined,
+      verdict,
+      lastMessage: this.lastMessages.get(node.id),
       downstreamNodes: downstream,
       atDepthLimit: node.rework_depth >= node.max_rework_depth,
     });
@@ -403,10 +361,12 @@ export class GraphHarness {
     for (const inpId of [...node.input_node_ids].sort()) {
       const inp = byId.get(inpId);
       if (!inp) continue;
-      const content = readOptionalFile(inp.handoff_path);
-      if (content) {
-        list.push({ id: inp.id, commitSha: inp.commit_sha, content });
-      }
+      list.push({
+        id: inp.id,
+        commitSha: inp.commit_sha,
+        handoffPath: inp.handoff_path,
+        content: readOptionalFile(inp.handoff_path),
+      });
     }
     return list;
   }
@@ -417,10 +377,11 @@ export class GraphHarness {
     if (!prior) return undefined;
     const stat =
       prior.start_sha && prior.commit_sha ? diffStat(this.repoDir, prior.start_sha, prior.commit_sha) : undefined;
+    const verdictRaw = readOptionalFile(prior.verdict_path);
     return {
       node: prior,
-      handoff: readOptionalFile(prior.handoff_path),
-      verdict: readOptionalFile(prior.verdict_path),
+      verdict: verdictRaw ? parseVerdictJson(verdictRaw) : null,
+      verdictRaw,
       diffStat: stat || undefined,
     };
   }
@@ -429,21 +390,27 @@ export class GraphHarness {
     node: NodeRecord,
     snap: GraphSnapshot,
     role: SessionRole,
-    opts?: { failedInputId?: string; conflicts?: string[] },
+    opts?: { failedInputId?: string; conflicts?: string[]; interrupted?: boolean },
   ): Promise<void> {
     const wt = node.worktree_path!;
     const upstreamHandoffs = this.collectUpstreamHandoffs(node, snap);
+    const nDir = this.nodeDir(node.id);
+    mkdirSync(nDir, { recursive: true });
+
     let type: string;
     let model: string | undefined;
     let prompt: string;
 
     if (role === "merge") {
-      type = "merge-resolver";
+      // Conflict resolution runs as a `merge` session of the node's work_agent (§3.7, §6)
+      type = node.work_agent;
+      model = node.work_model ?? undefined;
       prompt = buildMergePrompt({
         node,
         failedInputId: opts?.failedInputId ?? "upstream",
         conflicts: opts?.conflicts ?? unmergedFiles(wt),
         upstreamHandoffs,
+        interrupted: opts?.interrupted,
       });
     } else if (role === "work") {
       type = node.work_agent;
@@ -454,18 +421,18 @@ export class GraphHarness {
         handoffPath: node.handoff_path!,
         upstreamHandoffs,
         priorAttempt: this.collectPriorAttempt(node, snap),
+        interrupted: opts?.interrupted,
       });
     } else {
       type = node.validator_agent;
       model = node.validator_model ?? undefined;
-      const stat = diffStat(wt, node.start_sha!, node.commit_sha!);
       prompt = buildValidationPrompt({
         goal: snap.meta.goal,
         node,
         startSha: node.start_sha!,
         commitSha: node.commit_sha!,
-        diffStat: stat,
-        handoffContent: readOptionalFile(node.handoff_path),
+        verdictPath: node.verdict_path!,
+        interrupted: opts?.interrupted,
       });
     }
 
@@ -476,8 +443,13 @@ export class GraphHarness {
       cwd: wt,
       model,
       window: this.windowName(snap.meta.id),
+      env: {
+        PI_GRAPH_DIR: this.graphDir,
+        PI_GRAPH_NODE_DIR: nDir,
+      },
     });
 
+    this.handledTurns.set(launched.taskId, 0);
     insertSession(this.store, {
       id: launched.taskId,
       node_id: node.id,
@@ -492,9 +464,8 @@ export class GraphHarness {
   private remainingInputsToMerge(node: NodeRecord, snap: GraphSnapshot): MergeInputRef[] {
     const byId = new Map(snap.nodes.map((n) => [n.id, n]));
     const wt = node.worktree_path!;
-    const sortedIds = [...node.input_node_ids].sort();
     const remaining: MergeInputRef[] = [];
-    for (const id of sortedIds) {
+    for (const id of [...node.input_node_ids].sort()) {
       const inp = byId.get(id);
       if (!inp?.commit_sha) continue;
       if (!isAncestor(wt, inp.commit_sha, "HEAD")) {
@@ -504,19 +475,27 @@ export class GraphHarness {
     return remaining;
   }
 
-  private async startNode(node: NodeWithSessions, snap: GraphSnapshot): Promise<boolean> {
-    const nodeDir = join(this.graphDir, "nodes", node.id);
-    mkdirSync(nodeDir, { recursive: true });
-    const handoffPath = join(nodeDir, "handoff.md");
-    const verdictPath = join(nodeDir, "verdict.md");
+  private async startNode(node: NodeWithSessions, snap: GraphSnapshot): Promise<void> {
+    const nDir = this.nodeDir(node.id);
+    mkdirSync(nDir, { recursive: true });
+    const handoffPath = join(nDir, "handoff.md");
+    const verdictPath = join(nDir, "verdict.json");
 
     const byId = new Map(snap.nodes.map((n) => [n.id, n]));
-    const sortedInputs: MergeInputRef[] = [...node.input_node_ids]
-      .sort()
-      .map((id) => ({ id, sha: byId.get(id)!.commit_sha! }));
+    let baseSha: string;
+    let additionalInputs: MergeInputRef[] = [];
 
-    const baseSha = sortedInputs.length === 0 ? snap.meta.base_sha! : sortedInputs[0].sha;
-    const additionalInputs = sortedInputs.slice(1);
+    if (node.remediates) {
+      // Remediation node starts from the failed node's commit_sha (§3.7)
+      const prior = byId.get(node.remediates);
+      baseSha = prior?.commit_sha ?? prior?.start_sha ?? snap.meta.base_sha!;
+    } else {
+      const sortedInputs: MergeInputRef[] = [...node.input_node_ids]
+        .sort()
+        .map((id) => ({ id, sha: byId.get(id)!.commit_sha! }));
+      baseSha = sortedInputs.length === 0 ? snap.meta.base_sha! : sortedInputs[0].sha;
+      additionalInputs = sortedInputs.slice(1);
+    }
 
     transition(this.store, node.id, "WAITING", "WORKING", {
       started_at: this.nowIso(),
@@ -528,15 +507,17 @@ export class GraphHarness {
     try {
       wt = createWorktree(this.repoDir, snap.meta.id, node.id, baseSha, {
         setupCmd: snap.meta.worktree_setup,
+        agentDir: this.agentDir,
       });
     } catch (err) {
+      // worktree_setup failure fails node with failure_phase = crash (§3.7)
       await this.failNode(
         loadNode(this.store, node.id)!,
         "WORKING",
-        "work",
+        "crash",
         err instanceof Error ? err.message : String(err),
       );
-      return false;
+      return;
     }
 
     patchNode(this.store, node.id, {
@@ -553,116 +534,163 @@ export class GraphHarness {
             failedInputId: mergeRes.failedInputId,
             conflicts: mergeRes.conflicts,
           });
-          return true;
+          return;
         }
         await this.failNode(
           loadNode(this.store, node.id)!,
           "WORKING",
           "merge",
           mergeRes.error ?? "git merge failed",
+          { commitWip: true },
         );
-        return false;
+        return;
       }
       patchNode(this.store, node.id, { start_sha: mergeRes.headSha! });
     }
 
     await this.launchRole(loadNode(this.store, node.id)!, snap, "work");
-    return true;
+  }
+
+  private ensureWorktreeForRecovery(node: NodeRecord, snap: GraphSnapshot): NodeRecord {
+    if (node.worktree_path && existsSync(node.worktree_path)) return node;
+    const ref =
+      node.branch_name ??
+      (node.state === "VALIDATING" ? node.commit_sha : node.start_sha) ??
+      snap.meta.base_sha!;
+    const wt = createWorktree(this.repoDir, snap.meta.id, node.id, ref, {
+      setupCmd: snap.meta.worktree_setup,
+      agentDir: this.agentDir,
+    });
+    patchNode(this.store, node.id, { worktree_path: wt.path, branch_name: wt.branch });
+    return loadNode(this.store, node.id)!;
+  }
+
+  private async respawnOrFail(
+    node: NodeWithSessions,
+    snap: GraphSnapshot,
+    role: SessionRole,
+    reason: string,
+    opts?: { lastMessage?: string },
+  ): Promise<void> {
+    if (node.respawns < MAX_RESPAWNS) {
+      patchNode(this.store, node.id, {
+        respawns: node.respawns + 1,
+        active_session_id: null,
+        started_at: this.nowIso(),
+      });
+      const recovered = this.ensureWorktreeForRecovery(loadNode(this.store, node.id)!, snap);
+      await this.launchRole(recovered, snap, role, { interrupted: true });
+      return;
+    }
+
+    await this.failNode(
+      node,
+      node.state as "WORKING" | "VALIDATING",
+      "crash",
+      reason + " (respawn limit exceeded)",
+      { lastMessage: opts?.lastMessage, commitWip: node.state === "WORKING" },
+    );
   }
 
   private async tickActiveNode(node: NodeWithSessions, snap: GraphSnapshot): Promise<boolean> {
     const activeSession = node.sessions.find((s) => s.id === node.active_session_id);
+    const role: SessionRole =
+      activeSession?.role ?? (node.state === "VALIDATING" ? "validation" : "work");
 
-    // Timeout check
+    // Recovery if active_session_id is missing (e.g. crash mid-transition)
+    if (!node.active_session_id) {
+      const recovered = this.ensureWorktreeForRecovery(node, snap);
+      const recoverRole: SessionRole =
+        recovered.state === "VALIDATING"
+          ? "validation"
+          : isMergeInProgress(recovered.worktree_path!)
+            ? "merge"
+            : "work";
+      await this.launchRole(recovered, snap, recoverRole, { interrupted: true });
+      return true;
+    }
+
+    // Timeout check (§3.8 heartbeat case 4 -> respawn, then crash after 2 respawns)
     if (node.started_at) {
       const elapsedMs = this.now() - Date.parse(node.started_at);
       if (elapsedMs >= snap.meta.node_timeout_min * 60_000) {
-        if (node.active_session_id) {
-          try {
-            await this.runner.close(node.active_session_id);
-          } catch {
-            // ignore
-          }
-          const usage = await this.collectUsage(activeSession?.session_file);
-          closeSession(this.store, node.active_session_id, {
-            ended_at: this.nowIso(),
-            outcome: "timeout",
-            input_tokens: usage?.inputTokens,
-            output_tokens: usage?.outputTokens,
-            cost: usage?.cost,
-          });
+        try {
+          await this.runner.close(node.active_session_id);
+        } catch {
+          // ignore
         }
-        const phase: FailurePhase =
-          node.state === "VALIDATING" ? "validation" : activeSession?.role === "merge" ? "merge" : "work";
-        await this.failNode(
-          node,
-          node.state as "WORKING" | "VALIDATING",
-          phase,
+        const usage = await this.collectUsage(activeSession?.session_file);
+        closeSession(this.store, node.active_session_id, {
+          ended_at: this.nowIso(),
+          outcome: "timeout",
+          input_tokens: usage?.inputTokens,
+          output_tokens: usage?.outputTokens,
+          cost: usage?.cost,
+        });
+        await this.respawnOrFail(
+          loadNode(this.store, node.id)!,
+          snap,
+          role,
           "node timed out after " + snap.meta.node_timeout_min + " minutes",
         );
         return true;
       }
     }
 
-    // Recovery if active_session_id was cleared mid-crash
-    if (!node.active_session_id) {
-      if (node.state === "VALIDATING" && node.commit_sha) {
-        if (!node.worktree_path || !existsSync(node.worktree_path)) {
-          const wt = createWorktree(this.repoDir, snap.meta.id, node.id, node.commit_sha, {
-            setupCmd: snap.meta.worktree_setup,
-          });
-          patchNode(this.store, node.id, { worktree_path: wt.path, branch_name: wt.branch });
-        }
-        await this.launchRole(loadNode(this.store, node.id)!, snap, "validation");
-        return true;
-      }
-      if (node.state === "WORKING" && node.worktree_path && existsSync(node.worktree_path)) {
-        if (isMergeInProgress(node.worktree_path)) {
-          await this.launchRole(node, snap, "merge");
-        } else {
-          await this.launchRole(node, snap, "work");
-        }
-        return true;
-      }
-      await this.failNode(
-        node,
-        node.state as "WORKING" | "VALIDATING",
-        "crash",
-        "worktree missing during recovery",
-      );
-      return true;
-    }
-
     const agent = await this.runner.poll(node.active_session_id);
 
-    // Still starting or running
+    // Still starting or actively running
     if (agent && (agent.status === "starting" || (agent.status === "running" && agent.paneAlive))) {
       return false;
     }
 
-    // Settled normally (idle after >= 1 turn)
-    if (agent && agent.status === "idle" && agent.turns >= 1) {
+    // Idle with error stop reason -> heartbeat case 4 (respawn)
+    if (agent && agent.status === "idle" && agent.lastStopReason === "error") {
       const sessionFile = agent.sessionFile ?? activeSession?.session_file;
       const usage = await this.collectUsage(sessionFile);
       try {
         await this.runner.close(node.active_session_id);
       } catch {
-        // ignore close error
+        // ignore
       }
-      const role: SessionRole =
-        activeSession?.role ?? (node.state === "VALIDATING" ? "validation" : "work");
+      closeSession(this.store, node.active_session_id, {
+        ended_at: this.nowIso(),
+        outcome: "error",
+        model: agent.model ?? activeSession?.model ?? null,
+        session_file: sessionFile ?? null,
+        input_tokens: usage?.inputTokens,
+        output_tokens: usage?.outputTokens,
+        cost: usage?.cost,
+      });
+      await this.respawnOrFail(
+        loadNode(this.store, node.id)!,
+        snap,
+        role,
+        "subagent stopped with provider error",
+        { lastMessage: agent.result },
+      );
+      return true;
+    }
 
+    // Settled normally with a new turn beyond last handled turn
+    const prevTurns = this.handledTurns.get(node.active_session_id) ?? 0;
+    if (agent && agent.status === "idle" && agent.turns > prevTurns) {
       if (role === "merge") {
-        await this.handleMergeSettled(node, snap, agent, sessionFile, usage);
+        await this.handleMergeSettled(node, snap, agent, activeSession?.session_file);
       } else if (role === "work") {
-        await this.handleWorkSettled(node, snap, agent, sessionFile, usage);
+        await this.handleWorkSettled(node, snap, agent, activeSession?.session_file);
       } else {
-        await this.handleValidationSettled(node, agent, sessionFile, usage);
+        await this.handleValidationSettled(node, snap, agent, activeSession?.session_file);
       }
       return true;
     }
 
-    // Crashed / exited / pane gone
+    // Waiting for a nudged session to start/complete its next turn
+    if (agent && agent.status === "idle" && agent.paneAlive && agent.turns <= prevTurns) {
+      return false;
+    }
+
+    // Crashed / exited / pane vanished -> heartbeat case 4 (respawn)
     const sessionFile = agent?.sessionFile ?? activeSession?.session_file;
     const usage = await this.collectUsage(sessionFile);
     try {
@@ -679,21 +707,12 @@ export class GraphHarness {
       output_tokens: usage?.outputTokens,
       cost: usage?.cost,
     });
-
-    if (node.respawns < MAX_RESPAWNS) {
-      const nextRespawns = node.respawns + 1;
-      patchNode(this.store, node.id, { respawns: nextRespawns, active_session_id: null });
-      const role: SessionRole =
-        activeSession?.role ?? (node.state === "VALIDATING" ? "validation" : "work");
-      await this.launchRole(loadNode(this.store, node.id)!, snap, role);
-      return true;
-    }
-
-    await this.failNode(
-      node,
-      node.state as "WORKING" | "VALIDATING",
-      "crash",
-      "subagent crashed " + (node.respawns + 1) + " times (respawn limit exceeded)",
+    await this.respawnOrFail(
+      loadNode(this.store, node.id)!,
+      snap,
+      role,
+      "subagent exited unexpectedly",
+      { lastMessage: agent?.result },
     );
     return true;
   }
@@ -702,14 +721,21 @@ export class GraphHarness {
     node: NodeWithSessions,
     snap: GraphSnapshot,
     agent: AgentSnapshot,
-    sessionFile: string | null | undefined,
-    usage: UsageTotals | undefined,
+    fallbackSessionFile: string | null | undefined,
   ): Promise<void> {
-    const wt = node.worktree_path!;
-    const clean =
-      agent.lastStopReason !== "error" && !isMergeInProgress(wt) && isCleanWorktree(wt);
+    const sessionId = node.active_session_id!;
+    const sessionFile = agent.sessionFile ?? fallbackSessionFile;
+    const usage = await this.collectUsage(sessionFile);
+    try {
+      await this.runner.close(sessionId);
+    } catch {
+      // ignore
+    }
 
-    closeSession(this.store, node.active_session_id!, {
+    const wt = node.worktree_path!;
+    const clean = isMergeResolved(wt);
+
+    closeSession(this.store, sessionId, {
       ended_at: this.nowIso(),
       outcome: clean ? "ok" : "failed",
       model: agent.model ?? null,
@@ -724,9 +750,8 @@ export class GraphHarness {
         node,
         "WORKING",
         "merge",
-        agent.lastStopReason === "error"
-          ? "merge-resolver ended with provider error"
-          : "merge-resolver left unresolved merge or dirty working tree",
+        "merge session left unresolved merge or dirty working tree",
+        { lastMessage: agent.result, commitWip: true },
       );
       return;
     }
@@ -734,7 +759,6 @@ export class GraphHarness {
     const headSha = revParse(wt, "HEAD");
     patchNode(this.store, node.id, { start_sha: headSha, active_session_id: null });
 
-    // Check if any remaining upstream inputs still need merging
     const remaining = this.remainingInputsToMerge(node, snap);
     if (remaining.length > 0) {
       const mergeRes = mergeInputs(wt, remaining);
@@ -751,6 +775,7 @@ export class GraphHarness {
           "WORKING",
           "merge",
           mergeRes.error ?? "git merge failed for remaining inputs",
+          { commitWip: true },
         );
         return;
       }
@@ -764,18 +789,40 @@ export class GraphHarness {
     node: NodeWithSessions,
     snap: GraphSnapshot,
     agent: AgentSnapshot,
-    sessionFile: string | null | undefined,
-    usage: UsageTotals | undefined,
+    fallbackSessionFile: string | null | undefined,
   ): Promise<void> {
+    const sessionId = node.active_session_id!;
     const wt = node.worktree_path!;
-    const verify =
-      agent.lastStopReason === "error"
-        ? { ok: false, reason: "builder ended with provider error" }
-        : verifyWorkCommit(wt, node.start_sha!);
+    const verify = verifyWorkCommit(wt, node.start_sha!);
+    const handoffContent = readOptionalFile(node.handoff_path);
 
-    closeSession(this.store, node.active_session_id!, {
+    const missing: string[] = [];
+    if (!verify.ok) missing.push(verify.reason ?? "commit verification failed");
+    if (!handoffContent) {
+      missing.push("handoff file at `" + node.handoff_path + "` is missing or empty");
+    }
+
+    if (missing.length > 0 && !this.nudgedSessions.has(sessionId)) {
+      this.nudgedSessions.add(sessionId);
+      this.handledTurns.set(sessionId, agent.turns);
+      await this.runner.send(
+        sessionId,
+        "Completion check failed — please fix before ending your turn:\n- " + missing.join("\n- "),
+      );
+      return;
+    }
+
+    const sessionFile = agent.sessionFile ?? fallbackSessionFile;
+    const usage = await this.collectUsage(sessionFile);
+    try {
+      await this.runner.close(sessionId);
+    } catch {
+      // ignore
+    }
+
+    closeSession(this.store, sessionId, {
       ended_at: this.nowIso(),
-      outcome: verify.ok ? "ok" : "failed",
+      outcome: missing.length === 0 ? "ok" : "failed",
       model: agent.model ?? null,
       session_file: sessionFile ?? null,
       input_tokens: usage?.inputTokens,
@@ -783,15 +830,12 @@ export class GraphHarness {
       cost: usage?.cost,
     });
 
-    if (!verify.ok || !verify.commitSha) {
-      await this.failNode(node, "WORKING", "work", verify.reason ?? "work verification failed");
+    if (missing.length > 0 || !verify.commitSha) {
+      await this.failNode(node, "WORKING", "work", missing.join("; "), {
+        lastMessage: agent.result,
+        commitWip: true,
+      });
       return;
-    }
-
-    // Ensure handoff file exists (write fallback from final response if builder omitted it)
-    if (node.handoff_path && !existsSync(node.handoff_path) && agent.result) {
-      mkdirSync(dirname(node.handoff_path), { recursive: true });
-      writeFileSync(node.handoff_path, agent.result + "\n", "utf8");
     }
 
     transition(this.store, node.id, "WORKING", "VALIDATING", {
@@ -804,24 +848,67 @@ export class GraphHarness {
 
   private async handleValidationSettled(
     node: NodeWithSessions,
+    snap: GraphSnapshot,
     agent: AgentSnapshot,
-    sessionFile: string | null | undefined,
-    usage: UsageTotals | undefined,
+    fallbackSessionFile: string | null | undefined,
   ): Promise<void> {
-    const verdictText = agent.result ?? "";
-    const verdictPath = node.verdict_path ?? join(this.graphDir, "nodes", node.id, "verdict.md");
-    mkdirSync(dirname(verdictPath), { recursive: true });
-    writeFileSync(verdictPath, verdictText + (verdictText.endsWith("\n") ? "" : "\n"), "utf8");
+    const sessionId = node.active_session_id!;
+    const sessionFile = agent.sessionFile ?? fallbackSessionFile;
+    const wt = node.worktree_path!;
 
-    const parsed = agent.lastStopReason === "error" ? null : parseVerdict(verdictText);
-    const treeCheck =
-      node.worktree_path && node.commit_sha
-        ? checkTreeAtCommit(node.worktree_path, node.commit_sha)
-        : { ok: true };
+    // Ground truth tree check: validator MUST NOT modify HEAD or leave dirty tree (§3.8)
+    const treeCheck = checkTreeAtCommit(wt, node.commit_sha!);
+    if (!treeCheck.ok) {
+      const usage = await this.collectUsage(sessionFile);
+      try {
+        await this.runner.close(sessionId);
+      } catch {
+        // ignore
+      }
+      resetCleanToCommit(wt, node.commit_sha!);
+      closeSession(this.store, sessionId, {
+        ended_at: this.nowIso(),
+        outcome: "crash",
+        model: agent.model ?? null,
+        session_file: sessionFile ?? null,
+        input_tokens: usage?.inputTokens,
+        output_tokens: usage?.outputTokens,
+        cost: usage?.cost,
+      });
+      await this.respawnOrFail(
+        loadNode(this.store, node.id)!,
+        snap,
+        "validation",
+        "validator modified worktree (" + treeCheck.reason + ")",
+        { lastMessage: agent.result },
+      );
+      return;
+    }
 
-    const passed = parsed?.verdict === "PASS" && treeCheck.ok;
+    const verdictPath = node.verdict_path ?? join(this.nodeDir(node.id), "verdict.json");
+    const verdictRaw = readOptionalFile(verdictPath);
+    const parsed = verdictRaw ? parseVerdictJson(verdictRaw) : null;
 
-    closeSession(this.store, node.active_session_id!, {
+    if (!parsed && !this.nudgedSessions.has(sessionId)) {
+      this.nudgedSessions.add(sessionId);
+      this.handledTurns.set(sessionId, agent.turns);
+      await this.runner.send(
+        sessionId,
+        "Validation verdict file `" + verdictPath + "` is missing or invalid JSON. " +
+          "Write valid JSON with `{ \"verdict\": \"pass\" | \"fail\", \"summary\": \"...\", \"findings\": [{ \"criterion\": \"...\", \"status\": \"pass\" | \"fail\", \"evidence\": \"...\" }] }`.",
+      );
+      return;
+    }
+
+    const usage = await this.collectUsage(sessionFile);
+    try {
+      await this.runner.close(sessionId);
+    } catch {
+      // ignore
+    }
+
+    const passed = parsed?.verdict === "pass";
+    closeSession(this.store, sessionId, {
       ended_at: this.nowIso(),
       outcome: passed ? "pass" : "fail",
       model: agent.model ?? null,
@@ -832,8 +919,8 @@ export class GraphHarness {
     });
 
     if (passed) {
-      if (node.worktree_path && existsSync(node.worktree_path)) {
-        removeWorktree(this.repoDir, node.worktree_path);
+      if (existsSync(wt)) {
+        removeWorktree(this.repoDir, wt);
       }
       transition(this.store, node.id, "VALIDATING", "DONE", {
         verdict_path: verdictPath,
@@ -843,15 +930,7 @@ export class GraphHarness {
       return;
     }
 
-    const reason =
-      agent.lastStopReason === "error"
-        ? "validator ended with provider error"
-        : !treeCheck.ok
-          ? "validator modified git HEAD: " + treeCheck.reason
-          : !parsed
-            ? "validator output missing valid VERDICT: PASS/FAIL line"
-            : parsed.findings.split("\n")[0].slice(0, 300) || "validation failed";
-
-    await this.failNode(node, "VALIDATING", "validation", reason, { verdict_path: verdictPath });
+    const reason = parsed ? parsed.summary : "validator did not write valid verdict.json";
+    await this.failNode(node, "VALIDATING", "validation", reason, { lastMessage: agent.result });
   }
 }
