@@ -104,6 +104,13 @@ When this extension is loaded from a repo checkout with `-e` (as opposed to `~/.
 - Panes get the tmux server's environment plus the launcher's differing variables (see above), so a tmux server started before your keys were exported no longer breaks children.
 - Quitting a Pi session closes every subagent it launched (recursively); the root also kills the tmux session once it has no panes. Task files are kept as history.
 
+## Programmatic API (for sibling extensions)
+
+Sibling extensions (such as [`graph`](../graph/)) can drive `subagents` programmatically via `api.ts` and `types.ts`:
+
+- `registerTypes(defs)` (`types.ts`): registers additional built-in types on `globalThis[Symbol.for("my-pi-agent-plugins.subagents.types")]` so they resolve across Pi's per-extension module graphs and remain overridable by `~/.pi/agent/subagents/<type>.md`.
+- `launchTask`, `closeTask`, `sendToTask`, `readTaskStatus` (`api.ts`): support `managed: true` (omits the task from `subagents`'s own poller and model-facing tools while still closing it on `session_shutdown`), `cwd` (run the pane in a worktree), `stateCwd` / `PI_SUBAGENT_STATE_CWD` (keep task files under the root repo's state directory), `window` (place panes in a dedicated tmux window), `extraEnv`, and `extensions`.
+
 ## Limits and failure policy
 
 - No `tmux` or `pi` on `PATH`, unknown type, unresolvable skill, unknown or foreign task id: readable tool error, nothing launched.

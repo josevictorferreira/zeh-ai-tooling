@@ -12,6 +12,7 @@ Bun/TypeScript pi extensions, one directory each (`plugins/pi/<plugin>/index.ts`
 plugins/pi/
 ├── codegraph/      # CodeGraph CLI-backed semantic exploration
 ├── context7/       # Context7 documentation API client
+├── graph/          # deterministic DAG execution of dev tasks on top of subagents
 ├── hindsight/      # Hindsight memory API and automatic retention
 ├── lsp/            # language-server client, configuration, and pi hooks
 ├── notify/         # desktop notifications for agent outcomes via notify-send
@@ -48,7 +49,8 @@ plugins/pi/
 | Change the built-in SE skill or `--skill` loading | `skill-state/workflow.ts` | Spec ≤ 4 KB, used verbatim as `{spec}`. |
 | Change how subagents are launched, polled or handed back | `subagents/index.ts`, `subagents/tmux.ts` | `subagent_launch/wait/check/send/close`, `/subagents [--all]`, 1.5 s poller (10 s when all open tasks are idle), `subagent-result` message via `deliverAs: "steer"` or returned by `subagent_wait`; env forwarding via `tmux -e`; tmux session found by its `@pi_root` tag and named `<launcher tmux session>/pi-<pi session name or cwd>`, tiled panes. |
 | Change what a subagent reports or how it falls back | `subagents/child.ts` | Active when `PI_SUBAGENT_TASK` is set: result/status per `agent_settled`, inbox poll, one recovery per task (`setModel` fallback, or a same-model retry after 30 s). |
-| Change subagent types, overrides or the task registry | `subagents/types.ts`, `subagents/state.ts` | Built-in explorer/researcher/worker/oracle; `~/.pi/agent/subagents/<type>.md` overrides; one JSON per task under `~/.pi/agent/subagents/<cwd>/<root>/tasks/`. |
+| Change subagent types, overrides or the task registry | `subagents/types.ts`, `subagents/state.ts`, `subagents/api.ts` | Built-in explorer/researcher/worker/oracle + `registerTypes` global registry; `~/.pi/agent/subagents/<type>.md` overrides; `managed` flag & `PI_SUBAGENT_STATE_CWD` for sibling extensions; one JSON per task under `~/.pi/agent/subagents/<cwd>/<root>/tasks/`. |
+| Change graph DAG planning, CLI, git worktrees, or harness | `graph/index.ts`, `graph/harness.ts`, `graph/store.ts`, `graph/cli.ts`, `graph/git.ts`, `graph/scheduler.ts` | `/graph`, `/graph-start`, `/graph-status`, `/graph-stop`; SQLite WAL store + atomic `graph.json`; standalone Node 24 CLI (`cli.ts`); isolated worktrees under `~/.pi/agent/graph/`; `graph/<id>/result` branch; unbiased validation + failure re-planning. |
 
 ## CODE MAP
 The package has 22 TypeScript source files and no tests. Reference counts below are structural indicators from the source layout rather than a generated call graph.
@@ -111,6 +113,7 @@ The package has 22 TypeScript source files and no tests. Reference counts below 
 ```bash
 bun install
 bun run check
+bun run test
 ```
 
 ## NOTES

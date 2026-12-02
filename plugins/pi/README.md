@@ -7,6 +7,7 @@ Custom extensions for the [pi coding agent](https://github.com/badlogic/pi-mono)
 | Plugin | Description |
 | --- | --- |
 | [codegraph](codegraph/) | Semantic code search and exploration over a local [CodeGraph](https://github.com/colbymchenry/codegraph) index: `codegraph_explore` returns symbols' source, call paths and blast radius in one call (requires the `codegraph` CLI) |
+| [graph](graph/) | Deterministic DAG execution of development tasks on top of `subagents`: `/graph <goal>` plans into a SQLite-backed DAG, `/graph-start` runs work & independent validation in parallel git worktrees (one tmux pane per node), `/graph-status`, `/graph-stop`; points `graph/<id>/result` at the validated sink commit without touching your checked-out branch |
 | [hindsight](hindsight/) | Per-project long-term memory backed by a [Hindsight](https://github.com/vectorize-io/hindsight) REST API: auto-retains your prompts and final responses, `hindsight_recall` tool for search |
 | [context7](extensions/context7/) | Up-to-date library documentation from [Context7](https://context7.com): `context7_resolve_library_id` to find a library, `context7_query_docs` to fetch current docs and code examples |
 | [web-tools](web-tools/) | Web search and URL content extraction via the [Velox](https://velox.josevictor.me/docs) proxy: `web_search` and `web_fetch` tools |
@@ -38,6 +39,7 @@ step. Typechecking only:
 ```sh
 bun install
 bun run check
+bun run test
 ```
 
 To try a plugin live, run pi from a project containing a `.pi/extensions/`
