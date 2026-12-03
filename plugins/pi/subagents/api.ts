@@ -13,6 +13,7 @@ import {
   removeTask,
   shortId,
   updateTask,
+  writePrompt,
   writeSystemPrompt,
   writeTask,
   type TaskRecord,
@@ -210,8 +211,10 @@ export async function launchTask(deps: SubagentDeps, opts: LaunchOptions): Promi
     updatedAt: now,
   };
   let systemFile: string;
+  let promptFile: string;
   try {
     systemFile = await writeSystemPrompt(stateCwd, root, id, buildSystemPrompt(type));
+    promptFile = await writePrompt(stateCwd, root, id, opts.prompt);
     await writeTask(stateCwd, record);
   } catch (err) {
     throw new Error("cannot write task files: " + (err as Error).message);
@@ -226,7 +229,6 @@ export async function launchTask(deps: SubagentDeps, opts: LaunchOptions): Promi
     ...(type.tools ? ["--tools", type.tools.join(",")] : []),
     ...(skills ? ["--no-skills", ...skills.flatMap((p) => ["--skill", p])] : []),
     "--append-system-prompt", systemFile,
-    "--", opts.prompt,
   ];
   let paneId: string;
   let tmuxSession: string;
@@ -246,7 +248,8 @@ export async function launchTask(deps: SubagentDeps, opts: LaunchOptions): Promi
         PI_SUBAGENT_PARENT: record.parentSessionId,
         PI_SUBAGENT_STATE_CWD: stateCwd,
       },
-      command: argv.map(shellQuote).join(" "),
+      // the prompt is read from its file so its size does not count against tmux's command limit
+      command: argv.map(shellQuote).join(" ") + " -- \"$(cat " + shellQuote(promptFile) + ")\"",
     })));
   } catch (err) {
     await removeTask(stateCwd, root, id);

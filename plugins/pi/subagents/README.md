@@ -86,6 +86,7 @@ State lives outside the repository, keyed like skill-state's checkpoints:
   <taskId>.result.md   last final assistant text (overwritten each turn)
   <taskId>.inbox.jsonl follow-ups from subagent_send
   <taskId>.system.md   assembled system prompt
+  <taskId>.prompt.md   initial prompt, read by the pane's shell
 ```
 
 One file per task: the launcher writes it once, then only the child, then only the closer, so no locking is needed. Writes are tmp-then-rename.
@@ -117,6 +118,7 @@ Sibling extensions (such as [`graph`](../graph/)) can drive `subagents` programm
 
 - No `tmux` or `pi` on `PATH`, unknown type, unresolvable skill, unknown or foreign task id: readable tool error, nothing launched.
 - tmux failures (bad server, no permission) are returned with tmux's stderr; the pre-written record is removed.
+- tmux rejects a command line over about 16 KB (`command too long`). The prompt is therefore passed as `"$(cat <taskId>.prompt.md)"` and does not count; the forwarded environment still does.
 - Caps: result in the hand-back and `subagent_wait` 16 KB, in `subagent_check` 64 KB; tool-call tail 10 entries × 80 chars.
 - No dependency scheduling, no result piping between tasks, no per-launch overrides other than `model`, no Windows/non-tmux backend.
 - The launcher polls task files and `tmux list-panes` every 1.5 s while a task is starting or running, and every 10 s once all open tasks are idle and handed back. It stays fast for 30 s after a launch or `subagent_send`. The child polls its inbox every 1.5 s.

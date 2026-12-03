@@ -470,15 +470,25 @@ export class GraphHarness {
       env.PI_GRAPH_VERDICT_PATH = node.verdict_path;
     }
 
-    const launched = await this.runner.launch({
-      type,
-      title: role + ":" + node.id,
-      prompt,
-      cwd: wt,
-      model,
-      window: this.windowName(snap.meta.id),
-      env,
-    });
+    let launched;
+    try {
+      launched = await this.runner.launch({
+        type,
+        title: role + ":" + node.id,
+        prompt,
+        cwd: wt,
+        model,
+        window: this.windowName(snap.meta.id),
+        env,
+      });
+    } catch (err) {
+      // no pane to wait for: fail the node rather than reject the step (which would crash pi)
+      const state = role === "validation" ? "VALIDATING" : "WORKING";
+      await this.failNode(node, state, "crash", "launch failed: " + (err instanceof Error ? err.message : String(err)), {
+        commitWip: state === "WORKING",
+      });
+      return;
+    }
 
     this.handledTurns.set(launched.taskId, 0);
     insertSession(this.store, {

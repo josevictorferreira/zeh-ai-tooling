@@ -576,3 +576,28 @@ test("empty thinking-only stops retry without consuming the completion nudge bud
     rmSync(join(repoDir, ".."), { recursive: true, force: true });
   }
 });
+
+test("a launch error fails the node instead of rejecting the step", async () => {
+  const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
+  try {
+    const store = init(graphDir, { id: "0001-demo", goal: "Launch failure" });
+    applyGraph(store, { nodes: [{ id: "a", task_description: "Add a.txt", definition_of_done: "a.txt exists" }] });
+    patchMeta(store, { base_branch: "main", base_sha: baseSha, status: "RUNNING" });
+    store.close();
+
+    const runner = new FakeRunner(() => {
+      throw new Error("tmux new-window failed: command too long");
+    });
+    const harness = new GraphHarness({ repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner, callbacks: {} });
+
+    await harness.step();
+
+    const node = load(harness.store).nodes[0];
+    assert.equal(node.state, "FAILED");
+    assert.equal(node.failure_phase, "crash");
+    assert.match(node.failure_reason ?? "", /command too long/);
+    harness.close();
+  } finally {
+    rmSync(join(repoDir, ".."), { recursive: true, force: true });
+  }
+});

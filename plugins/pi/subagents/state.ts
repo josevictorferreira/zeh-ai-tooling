@@ -105,7 +105,7 @@ export async function updateTask(
 }
 
 export async function removeTask(cwd: string, rootSessionId: string, id: string): Promise<void> {
-  for (const suffix of [".json", ".result.md", ".inbox.jsonl", ".system.md"]) {
+  for (const suffix of [".json", ".result.md", ".inbox.jsonl", ".system.md", ".prompt.md"]) {
     await rm(taskFile(cwd, rootSessionId, id, suffix), { force: true });
   }
 }
@@ -193,6 +193,13 @@ export async function readResult(cwd: string, rootSessionId: string, id: string,
 export async function writeSystemPrompt(cwd: string, rootSessionId: string, id: string, text: string): Promise<string> {
   await mkdir(tasksDir(cwd, rootSessionId), { recursive: true });
   const path = taskFile(cwd, rootSessionId, id, ".system.md");
+  await writeAtomic(path, text);
+  return path;
+}
+
+/** The initial prompt, read by the pane's shell: tmux caps a command line at about 16 KB. */
+export async function writePrompt(cwd: string, rootSessionId: string, id: string, text: string): Promise<string> {
+  const path = taskFile(cwd, rootSessionId, id, ".prompt.md");
   await writeAtomic(path, text);
   return path;
 }
