@@ -14,7 +14,7 @@ import {
   updateTask,
   type TaskRecord,
 } from "./state";
-import { findSession, killSessionIfEmpty, livePanes, renameSession, shellQuote, type Exec } from "./tmux";
+import { findSession, killSessionIfEmpty, livePanes, paneSession, renameSession, shellQuote, type Exec } from "./tmux";
 import { BUILTIN_TYPES, describeType } from "./types";
 
 // Subagents: delegate work to separate interactive `pi` processes in tmux
@@ -266,7 +266,7 @@ export default function (pi: ExtensionAPI) {
       const tail = await toolCallTail(t.sessionFile, 10);
       const lines = [
         describe(t),
-        "pane " + (t.paneId ?? "?") + " in tmux session " + ((await findSession(exec, root)) ?? "(gone)") + (t.lastStopReason ? ", last stop reason " + t.lastStopReason : ""),
+        "pane " + (t.paneId ?? "?") + " in tmux session " + ((await paneSession(exec, t.paneId)) ?? "(gone)") + (t.lastStopReason ? ", last stop reason " + t.lastStopReason : ""),
         "",
         "## Last result", result ?? "(none yet)",
       ];
@@ -418,7 +418,7 @@ export default function (pi: ExtensionAPI) {
         if (tree.length === 0 && roots.length === 1) lines.push("no subagents in this session");
       }
       if (roots.length === 0) lines.push("no subagent history for " + stateCwd);
-      const name = await findSession(exec, rootOf(ctx));
+      const name = (await paneSession(exec, process.env.TMUX_PANE)) ?? (await findSession(exec, rootOf(ctx)));
       if (name) lines.push("", "panes live in tmux session " + name + " (tmux attach -t " + shellQuote("=" + name) + ")");
       ctx.ui.notify(lines.join("\n"), "info");
     },

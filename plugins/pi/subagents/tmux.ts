@@ -10,9 +10,9 @@ export type Exec = (command: string, args: string[], options?: ExecOptions) => P
 export const WINDOW_NAME = "subagents";
 const TIMEOUT = 5000;
 
-// tmux has no nested sessions. The session holding a root's panes is tagged
-// with this user option and found by it, so its name is free to describe where
-// it came from: "<launcher's tmux session>/pi-<pi session name or cwd>".
+// A launcher running in tmux gets its panes in a window of its own session.
+// Outside tmux a session is created for the root, tagged with this user option
+// and found by it, so its name is free to follow the pi session name.
 const ROOT_OPTION = "@pi_root";
 
 /** POSIX single-quote quoting; valid in sh, bash, zsh and fish. */
@@ -35,10 +35,14 @@ export async function hasSession(exec: Exec, name: string): Promise<boolean> {
 }
 
 export interface SpawnOptions {
-  /** Root session id; selects (or tags) the tmux session. */
+  /** Root session id; selects (or tags) the tmux session when `session` is unset. */
   root: string;
-  /** Name for the session when this root has none yet. */
+  /** The launcher's own tmux session; panes go to a window of it. Unset outside tmux. */
+  session?: string;
+  /** Name for the session created when the launcher is outside tmux and this root has none yet. */
   name: string;
+  /** Task title; the pane is titled with paneName(title). */
+  title: string;
   /** tmux window name inside the root's session; defaults to WINDOW_NAME ("subagents"). */
   window?: string;
   cwd: string;
@@ -70,16 +74,23 @@ export function cleanName(name: string): string {
   return name.replace(/[.:]/g, "_").trim();
 }
 
+/** Pane title for a task: its first three words in snake_case. */
+export function paneName(title: string): string {
+  const words = title.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().match(/[a-z0-9]+/g);
+  return words?.slice(0, 3).join("_") ?? "subagent";
+}
+
 /**
- * Run `command` in a new pane of the root's session, creating and tagging the
- * session when needed (the first subagent is then the first pane, no idle shell
- * is left). A name already taken by another session gets the root id appended.
+ * Run `command` in a new pane: in a window of the launcher's session, or, when
+ * the launcher is outside tmux, in the root's own session, created and tagged
+ * when needed (the first subagent is then the first pane, no idle shell is
+ * left). A name already taken by another session gets the root id appended.
  */
 export async function spawnPane(exec: Exec, options: SpawnOptions): Promise<{ paneId: string; session: string }> {
   const window = options.window ? cleanName(options.window) : WINDOW_NAME;
   const envArgs = Object.entries(options.env).flatMap(([k, v]) => ["-e", k + "=" + v]);
   const common = ["-c", options.cwd, ...envArgs, "-P", "-F", "#{pane_id}"];
-  let session = await findSession(exec, options.root);
+  let session = options.session ?? (await findSession(exec, options.root));
   let paneId: string;
   if (!session) {
     session = cleanName(options.name);
@@ -90,11 +101,15 @@ export async function spawnPane(exec: Exec, options: SpawnOptions): Promise<{ pa
     try {
       paneId = await tmux(exec, ["split-window", "-t", "=" + session + ":" + window, ...common, options.command]);
     } catch {
-      // the window was closed or renamed: start a fresh one with the same name
-      paneId = await tmux(exec, ["new-window", "-t", "=" + session + ":", "-n", window, ...common, options.command]);
+      // no such window (yet, or it was closed or renamed): start one, leaving the user's current window selected
+      paneId = await tmux(exec, ["new-window", "-d", "-t", "=" + session + ":", "-n", window, ...common, options.command]);
     }
   }
   await exec("tmux", ["select-layout", "-t", paneId, "tiled"], { timeout: TIMEOUT });
+  // pi sets the terminal title itself; keep ours, and show it on the pane border
+  await exec("tmux", ["set-option", "-p", "-t", paneId, "allow-set-title", "off"], { timeout: TIMEOUT });
+  await exec("tmux", ["select-pane", "-t", paneId, "-T", paneName(options.title)], { timeout: TIMEOUT });
+  await exec("tmux", ["set-option", "-w", "-t", paneId, "pane-border-status", "top"], { timeout: TIMEOUT });
   return { paneId, session };
 }
 

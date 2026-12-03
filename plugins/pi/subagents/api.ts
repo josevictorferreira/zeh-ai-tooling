@@ -41,7 +41,7 @@ function sharedLaunchCount(): Map<string, number> {
   return g[LAUNCH_COUNT_KEY] as Map<string, number>;
 }
 
-/** Serialize tmux spawns across extensions so parallel launches share one new session. */
+/** Serialize tmux spawns across extensions so parallel launches share one new session or window. */
 function enqueueSpawn<T>(fn: () => Promise<T>): Promise<T> {
   const g = globalThis as unknown as GlobalStore;
   const prev = (g[SPAWN_KEY] as Promise<unknown> | undefined) ?? Promise.resolve();
@@ -95,14 +95,14 @@ export function defaultStateCwd(ctx: ExtensionContext): string {
   return process.env.PI_SUBAGENT_STATE_CWD ?? ctx.cwd;
 }
 
-/** Name for a root's tmux session: under the launcher's own tmux session, after the pi session name (or cwd). */
+/** The tmux session holding a root's panes: the launcher's own, or outside tmux one named after the pi session name (or cwd). */
 export async function tmuxName(
   exec: Exec,
   ctx: ExtensionContext,
   label = ctx.sessionManager.getSessionName(),
 ): Promise<string> {
-  const parent = await paneSession(exec, process.env.TMUX_PANE);
-  return (parent ? parent + "/" : "") + "pi-" + (label?.trim() || basename(ctx.cwd)).slice(0, 40);
+  const own = await paneSession(exec, process.env.TMUX_PANE);
+  return own ?? "pi-" + (label?.trim() || basename(ctx.cwd)).slice(0, 40);
 }
 
 /**
@@ -233,7 +233,9 @@ export async function launchTask(deps: SubagentDeps, opts: LaunchOptions): Promi
   try {
     ({ paneId, session: tmuxSession } = await enqueueSpawn(async () => spawnPane(exec, {
       root,
+      session: await paneSession(exec, process.env.TMUX_PANE),
       name: await tmuxName(exec, ctx),
+      title: opts.title,
       window: opts.window,
       cwd: childCwd,
       env: {

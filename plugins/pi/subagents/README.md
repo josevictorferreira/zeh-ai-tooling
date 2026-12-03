@@ -98,11 +98,13 @@ When this extension is loaded from a repo checkout with `-e` (as opposed to `~/.
 
 ## tmux
 
-- One tmux session per root, named `<launcher tmux session>/pi-<pi session name or cwd basename>` (the prefix is left out when the launcher is not in tmux; `.` and `:` become `_`). tmux has no nested sessions, so the prefix is what places it next to its launcher in `choose-tree` (`prefix s`). A name another session already holds gets the root id8 appended. The session is tagged with the `@pi_root` user option and always found by that tag, so `/name` in the root renames it. Window `subagents`, one pane per task, `tiled` layout. The first subagent *is* the first pane (no idle shell); `/subagents` prints the attach command.
+- When the launcher runs inside tmux, panes open in a `subagents` window of its own session. The window is created in the background, so the launcher's window stays selected; switch to it to watch. Roots sharing a tmux session share that window.
+- When the launcher is outside tmux, the root gets its own session named `pi-<pi session name or cwd basename>` (`.` and `:` become `_`). A name another session already holds gets the root id8 appended. The session is tagged with the `@pi_root` user option and always found by that tag, so `/name` in the root renames it. The first subagent *is* the first pane (no idle shell); `/subagents` prints the attach command.
+- One pane per task, `tiled` layout. Each pane is titled with the first three words of its task title in snake_case (`Find auth middleware usage` → `find_auth_middleware`, accents stripped). `allow-set-title` is turned off for the pane so pi's own terminal title does not replace it, and the window gets `pane-border-status top` so the title is visible.
 - A pane cannot answer pi's project-trust prompt, so each child gets `--approve` or `--no-approve` matching the launcher's own trust decision.
 - More than about four concurrent subagents gets cramped. `tmux break-pane -d` moves a pane to its own window; the pane id is kept, so it is still tracked.
 - Panes get the tmux server's environment plus the launcher's differing variables (see above), so a tmux server started before your keys were exported no longer breaks children.
-- Quitting a Pi session closes every subagent it launched (recursively); the root also kills the tmux session once it has no panes. Task files are kept as history.
+- Quitting a Pi session closes every subagent it launched (recursively); a root outside tmux also kills its tmux session once it has no panes. Task files are kept as history.
 
 ## Programmatic API (for sibling extensions)
 
@@ -124,6 +126,6 @@ Sibling extensions (such as [`graph`](../graph/)) can drive `subagents` programm
 There is no test suite. Checks that were run (scratch scripts, not committed):
 
 1. `state.ts`/`types.ts`: tree and prefix resolution, inbox offsets, result capping, override merge (`tools` replaced, body appended), user-defined type, skill resolution and its failure.
-2. `tmux.ts` against a private server (`tmux -L subagents-test`): session created with the first pane, per-pane env and cwd visible inside the pane, listing, kill, kill-when-empty; `shellQuote` round-trips quotes, `$`, backticks and newlines through `sh`, `bash` and `zsh`.
+2. `tmux.ts` against a private server (`tmux -L subagents-test`): panes added to a background window of an existing session with their titles kept against an OSC title change, session created with the first pane, per-pane env and cwd visible inside the pane, listing, kill, kill-when-empty; `shellQuote` round-trips quotes, `$`, backticks and newlines through `sh`, `bash` and `zsh`.
 3. Child role in print mode (`PI_SUBAGENT_TASK=… pi --session-id … -p "Reply with the single word pong"`): record goes `running → idle (turns 1) → exited`, `sessionFile` set, `result.md` holds the reply; with an invalid primary key and `fallbackModel` set, the child switched models and still answered.
 4. End to end with an interactive parent in tmux: see the commit message of the launcher commit for the scenario and observed screen output.
