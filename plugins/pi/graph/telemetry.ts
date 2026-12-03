@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 
 export interface UsageTotals {
   inputTokens: number;
+  cacheReadTokens: number;
   outputTokens: number;
   cost: number;
 }
@@ -17,6 +18,7 @@ export function readSessionUsage(sessionFile: string): UsageTotals | undefined {
     return undefined;
   }
   let inputTokens = 0;
+  let cacheReadTokens = 0;
   let outputTokens = 0;
   let cost = 0;
   let found = false;
@@ -39,6 +41,7 @@ export function readSessionUsage(sessionFile: string): UsageTotals | undefined {
       if (entry.type === "message" && entry.message?.role === "assistant" && entry.message.usage) {
         const u = entry.message.usage;
         inputTokens += (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
+        cacheReadTokens += u.cacheRead ?? 0;
         outputTokens += u.output ?? 0;
         cost += u.cost?.total ?? 0;
         found = true;
@@ -47,5 +50,51 @@ export function readSessionUsage(sessionFile: string): UsageTotals | undefined {
       // skip malformed or partial trailing line
     }
   }
-  return found ? { inputTokens, outputTokens, cost } : undefined;
+  return found ? { inputTokens, cacheReadTokens, outputTokens, cost } : undefined;
+}
+
+/**
+ * Returns true when the latest assistant message in `sessionFile` stopped with
+ * `stopReason === "stop"` (not an error/toolUse), zero tool calls, and empty
+ * text output (e.g. a provider thinking-only empty stop).
+ */
+export function isLastAssistantEmptyStop(sessionFile: string | null | undefined): boolean {
+  if (!sessionFile || !existsSync(sessionFile)) return false;
+  let raw: string;
+  try {
+    raw = readFileSync(sessionFile, "utf8");
+  } catch {
+    return false;
+  }
+  const lines = raw.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    try {
+      const entry = JSON.parse(line) as {
+        type?: string;
+        message?: {
+          role?: string;
+          stopReason?: string;
+          content?: string | Array<{ type?: string; text?: string }>;
+        };
+      };
+      if (entry.type !== "message" || entry.message?.role !== "assistant") continue;
+      const stopReason = entry.message.stopReason ?? "stop";
+      if (stopReason !== "stop") return false;
+      const content = entry.message.content;
+      if (typeof content === "string") return content.trim().length === 0;
+      if (!Array.isArray(content)) return true;
+      let hasToolCall = false;
+      let text = "";
+      for (const block of content) {
+        if (block?.type === "toolCall") hasToolCall = true;
+        else if (block?.type === "text" && typeof block.text === "string") text += block.text;
+      }
+      return !hasToolCall && text.trim().length === 0;
+    } catch {
+      // skip malformed trailing line
+    }
+  }
+  return false;
 }

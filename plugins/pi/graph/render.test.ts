@@ -31,6 +31,7 @@ function makeNode(overrides: Partial<NodeWithSessions> & { id: string }): NodeWi
     started_at: null,
     completed_at: null,
     input_tokens: 0,
+    cache_read_tokens: 0,
     output_tokens: 0,
     estimated_cost: 0,
     sessions: [],
@@ -103,4 +104,30 @@ test("renderSummaryLine and renderWidgetLines summarize active counts", () => {
   const lines = renderWidgetLines(snap);
   assert.ok(lines.length >= 2);
   assert.ok(lines.some((l) => l.includes("api-fix1")));
+});
+
+test("renderAscii truncates long goals/setup and formats compact tokens with cache % and wall time", () => {
+  const snap = makeSnapshot();
+  snap.meta.status = "DONE";
+  snap.meta.goal = "A ".repeat(90) + "very long goal";
+  snap.meta.worktree_setup = "ln -sfn /very/long/path/to/videos videos && ln -sfn /very/long/path/to/node_modules node_modules";
+  snap.meta.approved_at = "2026-12-02T01:00:00Z";
+  snap.meta.completed_at = "2026-12-02T01:33:52Z";
+  snap.nodes = [
+    makeNode({
+      id: "n1",
+      state: "DONE",
+      input_tokens: 2_748_210,
+      cache_read_tokens: 2_445_907,
+      output_tokens: 70_220,
+    }),
+  ];
+  const out = renderAscii(snap);
+  const firstLine = out.split("\n")[0];
+  assert.ok(firstLine.includes("…"));
+  assert.ok(firstLine.length < 130);
+  assert.match(out, /setup=".*…"/);
+  assert.match(out, /2\.75Min\/70\.2kout/);
+  assert.match(out, /33m52s/);
+  assert.match(out, /2\.75M in \(89% cached\) \/ 70\.2k out/);
 });

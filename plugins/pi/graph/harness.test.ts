@@ -61,6 +61,7 @@ interface FakeTask {
   req: LaunchAgentRequest;
   snap: AgentSnapshot;
   usage?: UsageTotals;
+  emptyStop?: boolean;
   nudges: string[];
 }
 
@@ -96,7 +97,7 @@ class FakeRunner implements GraphRunner {
     const task: FakeTask = {
       req,
       snap: { status: "running", turns: 0, paneAlive: true, model: req.model ?? "mock/model", sessionFile: "/fake/" + taskId },
-      usage: { inputTokens: 100, outputTokens: 25, cost: 0.01 },
+      usage: { inputTokens: 100, cacheReadTokens: 80, outputTokens: 25, cost: 0.01 },
       nudges: [],
     };
     this.tasks.set(taskId, task);
@@ -130,6 +131,14 @@ class FakeRunner implements GraphRunner {
       if (t.snap.sessionFile === sessionFile) return t.usage;
     }
     return undefined;
+  }
+
+  isEmptyStop(sessionFile: string | null | undefined): boolean {
+    if (!sessionFile) return false;
+    for (const t of this.tasks.values()) {
+      if (t.snap.sessionFile === sessionFile) return Boolean(t.emptyStop);
+    }
+    return false;
   }
 }
 
@@ -459,6 +468,110 @@ test("restart recovery: new GraphHarness recovers WORKING node with vanished pan
     assert.equal(sawInterruptedPrompt, true);
     assert.equal(load(h2.store).nodes[0].respawns, 1);
     h2.close();
+  } finally {
+    rmSync(join(repoDir, ".."), { recursive: true, force: true });
+  }
+});
+
+test("multi-input sink succeeds without extra commit and passes CODEGRAPH_AUTO_INIT=0, role, verdict env, and baseSha", async () => {
+  const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
+  try {
+    const store = init(graphDir, { id: "0001-sink", goal: "Multi-input sink" });
+    applyGraph(store, {
+      nodes: [
+        { id: "a", task_description: "Add a", definition_of_done: "a exists" },
+        { id: "b", task_description: "Add b", definition_of_done: "b exists" },
+        { id: "sink", input_node_ids: ["a", "b"], task_description: "Verify merged", definition_of_done: "both pass" },
+      ],
+    });
+    patchMeta(store, { base_branch: "main", base_sha: baseSha, status: "RUNNING" });
+    store.close();
+
+    let sinkValReq: LaunchAgentRequest | undefined;
+    const runner = new FakeRunner((_id, req, task) => {
+      assert.equal(req.env.CODEGRAPH_AUTO_INIT, "0");
+      if (req.title === "work:a") {
+        assert.equal(req.env.PI_GRAPH_ROLE, "work");
+        commitFile(req.cwd, "a.txt", "a\n", "add a");
+        writeHandoff(req);
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      } else if (req.title === "work:b") {
+        commitFile(req.cwd, "b.txt", "b\n", "add b");
+        writeHandoff(req);
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      } else if (req.title === "work:sink") {
+        // No new commit created! Just write handoff.md on top of the merge commit.
+        writeHandoff(req);
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      } else if (req.title.startsWith("validation:")) {
+        assert.equal(req.env.PI_GRAPH_ROLE, "validation");
+        assert.ok(req.env.PI_GRAPH_VERDICT_PATH?.endsWith("verdict.json"));
+        if (req.title === "validation:sink") sinkValReq = req;
+        writeVerdict(req, "pass", "ok");
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      }
+    });
+
+    const harness = new GraphHarness({ repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner });
+    await runUntil(harness, () => load(harness.store).meta.status === "DONE");
+    const sinkNode = load(harness.store).nodes.find((n) => n.id === "sink")!;
+    assert.equal(sinkNode.state, "DONE");
+    assert.equal(sinkNode.commit_sha, sinkNode.start_sha);
+    assert.equal(sinkNode.cache_read_tokens, 160);
+    // Zero nudges needed for sink work session!
+    const sinkTask = [...runner.tasks.values()].find((t) => t.req.title === "work:sink")!;
+    assert.equal(sinkTask.nudges.length, 0);
+    // Sink validator prompt got Graph Base SHA
+    assert.ok(sinkValReq?.prompt.includes(baseSha));
+    harness.close();
+  } finally {
+    rmSync(join(repoDir, ".."), { recursive: true, force: true });
+  }
+});
+
+test("empty thinking-only stops retry without consuming the completion nudge budget", async () => {
+  const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
+  try {
+    const store = init(graphDir, { id: "0001-empty", goal: "Empty stop recovery" });
+    applyGraph(store, {
+      nodes: [{ id: "n1", task_description: "Add x", definition_of_done: "x exists" }],
+    });
+    patchMeta(store, { base_branch: "main", base_sha: baseSha, status: "RUNNING" });
+    store.close();
+
+    const nudgesSeen: string[] = [];
+    const runner = new FakeRunner(
+      (_id, req, task) => {
+        if (req.title === "work:n1") {
+          // Turn 1: empty thinking-only stop
+          task.emptyStop = true;
+          task.snap = { ...task.snap, status: "idle", turns: 1 };
+        } else if (req.title === "validation:n1") {
+          writeVerdict(req, "pass", "ok");
+          task.snap = { ...task.snap, status: "idle", turns: 1 };
+        }
+      },
+      (_id, msg, task) => {
+        nudgesSeen.push(msg);
+        if (nudgesSeen.length === 1) {
+          // Turn 2: real stop, committed code, but forgot handoff.md -> should STILL get the completion nudge!
+          task.emptyStop = false;
+          commitFile(task.req.cwd, "x.txt", "ok\n", "add x");
+          task.snap = { ...task.snap, status: "idle", turns: 2 };
+        } else if (nudgesSeen.length === 2) {
+          // Turn 3: writes handoff after completion nudge
+          writeHandoff(task.req);
+          task.snap = { ...task.snap, status: "idle", turns: 3 };
+        }
+      },
+    );
+
+    const harness = new GraphHarness({ repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner });
+    await runUntil(harness, () => load(harness.store).meta.status === "DONE");
+    assert.equal(nudgesSeen.length, 2);
+    assert.match(nudgesSeen[0], /no text or tool calls/i);
+    assert.match(nudgesSeen[1], /Completion check failed/i);
+    harness.close();
   } finally {
     rmSync(join(repoDir, ".."), { recursive: true, force: true });
   }

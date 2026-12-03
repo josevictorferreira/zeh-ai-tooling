@@ -47,7 +47,7 @@ import {
   type SessionRole,
   type Store,
 } from "./store.ts";
-import { readSessionUsage, type UsageTotals } from "./telemetry.ts";
+import { isLastAssistantEmptyStop, readSessionUsage, type UsageTotals } from "./telemetry.ts";
 
 // Deterministic DAG scheduler and node lifecycle harness (§3.8, §3.9).
 // No Pi SDK imports — all side effects are injected via GraphRunner so
@@ -55,6 +55,7 @@ import { readSessionUsage, type UsageTotals } from "./telemetry.ts";
 
 const POLL_MS = 2_000;
 const MAX_RESPAWNS = 2;
+const MAX_EMPTY_RETRIES = 2;
 
 export type { UsageTotals };
 
@@ -84,6 +85,7 @@ export interface GraphRunner {
   send(taskId: string, message: string): Promise<void>;
   close(taskId: string): Promise<void>;
   readUsage?(sessionFile: string): Promise<UsageTotals | undefined>;
+  isEmptyStop?(sessionFile: string | null | undefined, agent: AgentSnapshot): boolean;
 }
 
 export interface HarnessCallbacks {
@@ -134,6 +136,7 @@ export class GraphHarness {
   private notifiedFailures = new Set<string>();
   private lastMessages = new Map<string, string>();
   private nudgedSessions = new Set<string>();
+  private emptyRetries = new Map<string, number>();
   private handledTurns = new Map<string, number>();
   private lastStalledSig: string | undefined;
 
@@ -309,6 +312,26 @@ export class GraphHarness {
     return readSessionUsage(sessionFile);
   }
 
+  private async maybeRetryEmptyStop(
+    sessionId: string,
+    agent: AgentSnapshot,
+    sessionFile: string | null | undefined,
+  ): Promise<boolean> {
+    const count = this.emptyRetries.get(sessionId) ?? 0;
+    if (count >= MAX_EMPTY_RETRIES) return false;
+    const isEmpty = this.runner.isEmptyStop
+      ? this.runner.isEmptyStop(sessionFile, agent)
+      : isLastAssistantEmptyStop(sessionFile);
+    if (!isEmpty) return false;
+    this.emptyRetries.set(sessionId, count + 1);
+    this.handledTurns.set(sessionId, agent.turns);
+    await this.runner.send(
+      sessionId,
+      "Your previous response ended with no text or tool calls. Please continue your task.",
+    );
+    return true;
+  }
+
   private async failNode(
     node: NodeRecord,
     from: "WORKING" | "VALIDATING",
@@ -429,11 +452,22 @@ export class GraphHarness {
       prompt = buildValidationPrompt({
         goal: snap.meta.goal,
         node,
+        baseSha: snap.meta.base_sha,
         startSha: node.start_sha!,
         commitSha: node.commit_sha!,
         verdictPath: node.verdict_path!,
         interrupted: opts?.interrupted,
       });
+    }
+
+    const env: Record<string, string> = {
+      PI_GRAPH_DIR: this.graphDir,
+      PI_GRAPH_NODE_DIR: nDir,
+      PI_GRAPH_ROLE: role,
+      CODEGRAPH_AUTO_INIT: "0",
+    };
+    if (role === "validation" && node.verdict_path) {
+      env.PI_GRAPH_VERDICT_PATH = node.verdict_path;
     }
 
     const launched = await this.runner.launch({
@@ -443,10 +477,7 @@ export class GraphHarness {
       cwd: wt,
       model,
       window: this.windowName(snap.meta.id),
-      env: {
-        PI_GRAPH_DIR: this.graphDir,
-        PI_GRAPH_NODE_DIR: nDir,
-      },
+      env,
     });
 
     this.handledTurns.set(launched.taskId, 0);
@@ -624,6 +655,7 @@ export class GraphHarness {
           ended_at: this.nowIso(),
           outcome: "timeout",
           input_tokens: usage?.inputTokens,
+          cache_read_tokens: usage?.cacheReadTokens,
           output_tokens: usage?.outputTokens,
           cost: usage?.cost,
         });
@@ -659,6 +691,7 @@ export class GraphHarness {
         model: agent.model ?? activeSession?.model ?? null,
         session_file: sessionFile ?? null,
         input_tokens: usage?.inputTokens,
+        cache_read_tokens: usage?.cacheReadTokens,
         output_tokens: usage?.outputTokens,
         cost: usage?.cost,
       });
@@ -704,6 +737,7 @@ export class GraphHarness {
       model: agent?.model ?? activeSession?.model ?? null,
       session_file: sessionFile ?? null,
       input_tokens: usage?.inputTokens,
+      cache_read_tokens: usage?.cacheReadTokens,
       output_tokens: usage?.outputTokens,
       cost: usage?.cost,
     });
@@ -725,6 +759,13 @@ export class GraphHarness {
   ): Promise<void> {
     const sessionId = node.active_session_id!;
     const sessionFile = agent.sessionFile ?? fallbackSessionFile;
+    const wt = node.worktree_path!;
+    const clean = isMergeResolved(wt);
+
+    if (!clean && (await this.maybeRetryEmptyStop(sessionId, agent, sessionFile))) {
+      return;
+    }
+
     const usage = await this.collectUsage(sessionFile);
     try {
       await this.runner.close(sessionId);
@@ -732,15 +773,13 @@ export class GraphHarness {
       // ignore
     }
 
-    const wt = node.worktree_path!;
-    const clean = isMergeResolved(wt);
-
     closeSession(this.store, sessionId, {
       ended_at: this.nowIso(),
       outcome: clean ? "ok" : "failed",
       model: agent.model ?? null,
       session_file: sessionFile ?? null,
       input_tokens: usage?.inputTokens,
+      cache_read_tokens: usage?.cacheReadTokens,
       output_tokens: usage?.outputTokens,
       cost: usage?.cost,
     });
@@ -792,8 +831,11 @@ export class GraphHarness {
     fallbackSessionFile: string | null | undefined,
   ): Promise<void> {
     const sessionId = node.active_session_id!;
+    const sessionFile = agent.sessionFile ?? fallbackSessionFile;
     const wt = node.worktree_path!;
-    const verify = verifyWorkCommit(wt, node.start_sha!);
+    const verify = verifyWorkCommit(wt, node.start_sha!, {
+      allowNoCommit: node.input_node_ids.length >= 2,
+    });
     const handoffContent = readOptionalFile(node.handoff_path);
 
     const missing: string[] = [];
@@ -802,17 +844,21 @@ export class GraphHarness {
       missing.push("handoff file at `" + node.handoff_path + "` is missing or empty");
     }
 
-    if (missing.length > 0 && !this.nudgedSessions.has(sessionId)) {
-      this.nudgedSessions.add(sessionId);
-      this.handledTurns.set(sessionId, agent.turns);
-      await this.runner.send(
-        sessionId,
-        "Completion check failed — please fix before ending your turn:\n- " + missing.join("\n- "),
-      );
-      return;
+    if (missing.length > 0) {
+      if (await this.maybeRetryEmptyStop(sessionId, agent, sessionFile)) {
+        return;
+      }
+      if (!this.nudgedSessions.has(sessionId)) {
+        this.nudgedSessions.add(sessionId);
+        this.handledTurns.set(sessionId, agent.turns);
+        await this.runner.send(
+          sessionId,
+          "Completion check failed — please fix before ending your turn:\n- " + missing.join("\n- "),
+        );
+        return;
+      }
     }
 
-    const sessionFile = agent.sessionFile ?? fallbackSessionFile;
     const usage = await this.collectUsage(sessionFile);
     try {
       await this.runner.close(sessionId);
@@ -826,6 +872,7 @@ export class GraphHarness {
       model: agent.model ?? null,
       session_file: sessionFile ?? null,
       input_tokens: usage?.inputTokens,
+      cache_read_tokens: usage?.cacheReadTokens,
       output_tokens: usage?.outputTokens,
       cost: usage?.cost,
     });
@@ -872,6 +919,7 @@ export class GraphHarness {
         model: agent.model ?? null,
         session_file: sessionFile ?? null,
         input_tokens: usage?.inputTokens,
+        cache_read_tokens: usage?.cacheReadTokens,
         output_tokens: usage?.outputTokens,
         cost: usage?.cost,
       });
@@ -889,15 +937,20 @@ export class GraphHarness {
     const verdictRaw = readOptionalFile(verdictPath);
     const parsed = verdictRaw ? parseVerdictJson(verdictRaw) : null;
 
-    if (!parsed && !this.nudgedSessions.has(sessionId)) {
-      this.nudgedSessions.add(sessionId);
-      this.handledTurns.set(sessionId, agent.turns);
-      await this.runner.send(
-        sessionId,
-        "Validation verdict file `" + verdictPath + "` is missing or invalid JSON. " +
-          "Write valid JSON with `{ \"verdict\": \"pass\" | \"fail\", \"summary\": \"...\", \"findings\": [{ \"criterion\": \"...\", \"status\": \"pass\" | \"fail\", \"evidence\": \"...\" }] }`.",
-      );
-      return;
+    if (!parsed) {
+      if (await this.maybeRetryEmptyStop(sessionId, agent, sessionFile)) {
+        return;
+      }
+      if (!this.nudgedSessions.has(sessionId)) {
+        this.nudgedSessions.add(sessionId);
+        this.handledTurns.set(sessionId, agent.turns);
+        await this.runner.send(
+          sessionId,
+          "Validation verdict file `" + verdictPath + "` is missing or invalid JSON. " +
+            "Write valid JSON with `{ \"verdict\": \"pass\" | \"fail\", \"summary\": \"...\", \"findings\": [{ \"criterion\": \"...\", \"status\": \"pass\" | \"fail\", \"evidence\": \"...\" }] }`.",
+        );
+        return;
+      }
     }
 
     const usage = await this.collectUsage(sessionFile);
@@ -914,6 +967,7 @@ export class GraphHarness {
       model: agent.model ?? null,
       session_file: sessionFile ?? null,
       input_tokens: usage?.inputTokens,
+      cache_read_tokens: usage?.cacheReadTokens,
       output_tokens: usage?.outputTokens,
       cost: usage?.cost,
     });

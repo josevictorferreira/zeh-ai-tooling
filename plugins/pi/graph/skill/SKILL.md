@@ -119,7 +119,7 @@ node /path/to/graph/cli.ts .agents/graphs/0001-auth escalate api-auth \
 - `task_description` and `definition_of_done`: non-empty.
 - `input_node_ids`: every entry must reference an existing node id; no self-references, no duplicates, no cycles.
 - **Single sink**: exactly one node has no downstream consumers. Its commit becomes `graph/<id>/result`.
-- `worktree_setup`: optional shell command run in every fresh worktree (e.g. `"bun install"` or `"npm ci"`). Remember that fresh git worktrees do NOT contain untracked files like `node_modules` or `.env`.
+- `worktree_setup`: optional shell command run in every fresh worktree (e.g. `"bun install"` or `"npm ci"`). Remember that fresh git worktrees do NOT contain untracked files like `node_modules` or `.env`. Any untracked files/symlinks created by `worktree_setup` (including symlinks to directories ignored with a trailing `/` in `.gitignore`) are automatically excluded per-worktree by the harness — never ask builders to edit `.git/info/exclude`.
 
 ---
 
@@ -127,8 +127,8 @@ node /path/to/graph/cli.ts .agents/graphs/0001-auth escalate api-auth \
 
 1. **One reviewable change per node.** Each node produces one coherent commit (or small stack of commits) in its own worktree and is validated independently. Avoid giant monolithic nodes and avoid micro-nodes that edit 2 lines.
 2. **Parallelize independent tracks.** Split independent modules/layers into parallel branches that touch disjoint files to minimize merge conflicts.
-3. **Always finish with a single integration sink.** When parallel branches converge, add a final sink node whose `input_node_ids` list all converging branches and whose `definition_of_done` explicitly verifies every item in `plan.md`'s Definition of Done.
-4. **Make every `definition_of_done` concrete and executable.** Avoid vague criteria like "works well" or "clean code". Specify exact tests, commands, HTTP responses, CLI flags, or UI states that an independent validator can verify from scratch without talking to the builder.
+3. **Always finish with a single integration sink.** When parallel branches converge, add a final sink node whose `input_node_ids` list all converging branches and whose `definition_of_done` explicitly verifies every item in `plan.md`'s Definition of Done. Multi-input nodes may complete without creating an extra commit if the merged tree already passes every DoD check.
+4. **Make every `definition_of_done` concrete and executable — and verify baseline commands first.** Avoid vague criteria like "works well" or "clean code". Before baking any test, lint, or typecheck command into a node's DoD, run that exact command once on `HEAD` during planning: if unrelated pre-existing tests fail on `base_sha`, scope the DoD command (e.g. `-k ...` or specific test paths) or document the exact baseline exclusion so builders and validators don't burn turns investigating pre-existing failures.
 5. **Never put graph topology in `plan.md`.** `plan.md` holds WHAT is built and HOW it is accepted (`Goal`, `Scope`, `Decisions`, `Definition of Done`). Topology, agents, and models belong ONLY in `graph.draft.json`.
 
 ---

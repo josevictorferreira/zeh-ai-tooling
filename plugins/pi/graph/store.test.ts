@@ -314,3 +314,34 @@ test("applyGraph is rejected outside PLANNING and is idempotent in PLANNING", ()
     }
   });
 });
+
+test("open migrates legacy DB without cache_read_tokens and closeSession rolls up cache_read_tokens", () => {
+  withTempDir((dir) => {
+    const store = init(dir, { id: "0001-mig", goal: "Migrate" });
+    applyGraph(store, {
+      nodes: [{ id: "a", task_description: "ta", definition_of_done: "da" }],
+    });
+    // Simulate a legacy DB created before cache_read_tokens existed
+    store.db.exec("ALTER TABLE nodes DROP COLUMN cache_read_tokens;");
+    store.db.exec("ALTER TABLE sessions DROP COLUMN cache_read_tokens;");
+    store.close();
+
+    const migrated = open(dir);
+    try {
+      insertSession(migrated, { id: "s1", node_id: "a", role: "work", started_at: "2026-12-02T00:00:00Z" });
+      closeSession(migrated, "s1", {
+        ended_at: "2026-12-02T00:01:00Z",
+        outcome: "ok",
+        input_tokens: 1000,
+        cache_read_tokens: 850,
+        output_tokens: 200,
+        cost: 0.02,
+      });
+      const snap = load(migrated);
+      assert.equal(snap.nodes[0].cache_read_tokens, 850);
+      assert.equal(snap.nodes[0].sessions[0].cache_read_tokens, 850);
+    } finally {
+      migrated.close();
+    }
+  });
+});

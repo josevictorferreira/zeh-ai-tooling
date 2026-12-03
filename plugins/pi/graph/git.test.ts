@@ -6,10 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   checkTreeAtCommit,
+  cleanGraphBranches,
   createWorktree,
   isCleanWorktree,
   isMergeInProgress,
   isMergeResolved,
+  listGraphBranches,
   mergeInputs,
   removeWorktree,
   resetCleanToCommit,
@@ -179,5 +181,87 @@ test("setResultBranch sets graph/<id>/result without touching checked-out branch
     // Checked-out main branch is untouched!
     assert.equal(revParse(repoDir, "HEAD"), baseSha);
     assert.equal(git(repoDir, ["status", "--porcelain"]), "");
+  });
+});
+
+test("worktree_setup symlinks to trailing-slash gitignored dirs are auto-excluded per-worktree", () => {
+  withRepo((repoDir, _baseSha, agentDir) => {
+    writeFileSync(join(repoDir, ".gitignore"), "videos/\nnode_modules/\n", "utf8");
+    git(repoDir, ["add", ".gitignore"]);
+    git(repoDir, ["commit", "-q", "-m", "add gitignore"]);
+    const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+    execFileSync("mkdir", ["-p", join(repoDir, "videos"), join(repoDir, "node_modules")]);
+    const infoExcludeBefore = existsSync(join(repoDir, ".git", "info", "exclude"))
+      ? readFileSync(join(repoDir, ".git", "info", "exclude"), "utf8")
+      : "";
+
+    const setupCmd =
+      "ln -sfn " + JSON.stringify(join(repoDir, "videos")) + " videos && " +
+      "ln -sfn " + JSON.stringify(join(repoDir, "node_modules")) + " node_modules";
+    const wt = createWorktree(repoDir, "0001-demo", "n1", baseSha, { setupCmd, agentDir });
+
+    // Symlinks exist, yet git status is clean and main repo's .git/info/exclude is untouched!
+    assert.equal(existsSync(join(wt.path, "videos")), true);
+    assert.equal(existsSync(join(wt.path, "node_modules")), true);
+    assert.equal(isCleanWorktree(wt.path), true);
+    const infoExcludeAfter = existsSync(join(repoDir, ".git", "info", "exclude"))
+      ? readFileSync(join(repoDir, ".git", "info", "exclude"), "utf8")
+      : "";
+    assert.equal(infoExcludeAfter, infoExcludeBefore);
+
+    // resetCleanToCommit removes stray files while preserving setup symlinks
+    writeFileSync(join(wt.path, "stray.txt"), "junk\n", "utf8");
+    assert.equal(isCleanWorktree(wt.path), false);
+    resetCleanToCommit(wt.path, baseSha);
+    assert.equal(existsSync(join(wt.path, "stray.txt")), false);
+    assert.equal(existsSync(join(wt.path, "videos")), true);
+    assert.equal(isCleanWorktree(wt.path), true);
+
+    removeWorktree(repoDir, wt.path);
+  });
+});
+
+test("verifyWorkCommit allowNoCommit accepts clean HEAD === startSha and rejects dirty trees", () => {
+  withRepo((repoDir, baseSha, agentDir) => {
+    const wt = createWorktree(repoDir, "0001-demo", "sink", baseSha, { agentDir });
+    const okRes = verifyWorkCommit(wt.path, wt.startSha, { allowNoCommit: true });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.commitSha, baseSha);
+
+    writeFileSync(join(wt.path, "dirty.txt"), "x\n", "utf8");
+    const dirtyRes = verifyWorkCommit(wt.path, wt.startSha, { allowNoCommit: true });
+    assert.equal(dirtyRes.ok, false);
+    assert.match(dirtyRes.reason ?? "", /dirty/i);
+
+    removeWorktree(repoDir, wt.path);
+  });
+});
+
+test("cleanGraphBranches refuses unmerged result unless forced, and deletes all branches after merge", () => {
+  withRepo((repoDir, baseSha, agentDir) => {
+    const wt = createWorktree(repoDir, "0001-demo", "n1", baseSha, { agentDir });
+    writeFileSync(join(wt.path, "feat.txt"), "ok\n", "utf8");
+    git(wt.path, ["add", "feat.txt"]);
+    git(wt.path, ["commit", "-q", "-m", "feat"]);
+    const sha = revParse(wt.path, "HEAD");
+    removeWorktree(repoDir, wt.path);
+    setResultBranch(repoDir, "0001-demo", sha);
+
+    assert.deepEqual(listGraphBranches(repoDir, "0001-demo").sort(), [
+      "graph/0001-demo/n1",
+      "graph/0001-demo/result",
+    ]);
+
+    // Refused before merge
+    const blocked = cleanGraphBranches(repoDir, "0001-demo");
+    assert.equal(blocked.deleted.length, 0);
+    assert.match(blocked.skippedReason ?? "", /not merged/i);
+
+    // Merge result into main, then clean succeeds
+    git(repoDir, ["merge", "--no-ff", "--no-edit", "graph/0001-demo/result"]);
+    const cleaned = cleanGraphBranches(repoDir, "0001-demo");
+    assert.equal(cleaned.skippedReason, undefined);
+    assert.deepEqual(cleaned.deleted.sort(), ["graph/0001-demo/n1", "graph/0001-demo/result"]);
+    assert.deepEqual(listGraphBranches(repoDir, "0001-demo"), []);
   });
 });

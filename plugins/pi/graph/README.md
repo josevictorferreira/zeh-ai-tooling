@@ -12,6 +12,7 @@ Design and decisions: [`.agents/specs/0004-graph/plan.md`](../.agents/specs/0004
 | `/graph-start [id]` | Runs environment and DAG pre-flight checks. In `PLANNING`, renders the full topology and asks for confirmation (`Yes`/`No`) before transitioning to `RUNNING`. In `RUNNING` (resume after `/graph-stop` or Pi restart), skips confirmation and resumes immediately. |
 | `/graph-status [id]` | Prints the ASCII topology with per-node states, SHAs, elapsed times, tokens, cost, tmux attach command, and merge command when `DONE`. |
 | `/graph-stop` | Stops the active harness loop cleanly (closing running panes and clearing `harness_pid`) while leaving `status: RUNNING` so `/graph-start` can resume from the last durable state. |
+| `/graph-clean [id] [--force]` | Deletes all `graph/<id>/*` branches once `graph/<id>/result` is merged into `HEAD` (or unconditionally with `--force`). |
 
 No model-facing tools are registered. The planner/re-planner drives graph mutations strictly through the standalone CLI (`cli.ts`).
 
@@ -42,7 +43,7 @@ Built-in graph agent types (registered via `subagents/types.ts`'s `registerTypes
 | Agent | Role | Tools |
 | --- | --- | --- |
 | `builder` | Default `work_agent` (and merge conflict resolution) | All tools |
-| `validator` | Default `validator_agent` (independent diff/test verification) | `read, grep, find, ls, bash, lsp, codegraph_explore, codegraph_node` |
+| `validator` | Default `validator_agent` (independent diff/test verification) | `read, grep, find, ls, bash, write` (guarded to `verdict.json` only), `lsp, codegraph_explore, codegraph_node, codemode, tool_search` |
 | `web-qa` | Optional `validator_agent` for browser/UI nodes | Same as `validator` + Playwright/DevTools MCP tools, skills `browser-dev-cycle`, `adversarial-ux-test` |
 
 ## Git, Worktrees, and Artifacts

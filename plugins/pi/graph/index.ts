@@ -20,7 +20,7 @@ import {
 import type { Exec } from "../subagents/tmux";
 import { registerTypes, resolveSkills, resolveType, type SubagentType } from "../subagents/types";
 import { checkGitRepo, checkDag, discoverAgentNames } from "./preflight.ts";
-import { revParse } from "./git.ts";
+import { cleanGraphBranches, revParse } from "./git.ts";
 import { GraphHarness, type GraphRunner } from "./harness.ts";
 import { buildKickoffPrompt } from "./prompts.ts";
 import { renderAscii, renderMermaid, renderSummaryLine, renderWidgetLines } from "./render.ts";
@@ -40,8 +40,36 @@ function isInside(targetPath: string, rootDir: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
-function registerChildGuard(pi: ExtensionAPI, graphDir: string, nodeDir: string | undefined): void {
+function registerChildGuard(
+  pi: ExtensionAPI,
+  graphDir: string,
+  nodeDir: string | undefined,
+  role: string | undefined,
+  verdictPath: string | undefined,
+): void {
+  const resolvedVerdict = verdictPath ? resolve(verdictPath) : undefined;
   pi.on("tool_call", (event, ctx) => {
+    if (role === "validation") {
+      if (isToolCallEventType("edit", event)) {
+        return {
+          block: true,
+          reason: "Blocked: validator subagents may not edit files.",
+        };
+      }
+      if (isToolCallEventType("write", event)) {
+        const target = resolve(ctx.cwd, event.input.path);
+        if (!resolvedVerdict || target !== resolvedVerdict) {
+          return {
+            block: true,
+            reason:
+              "Blocked: validator subagents may only write to their verdict file (" +
+              (resolvedVerdict ?? "none") +
+              ").",
+          };
+        }
+        return;
+      }
+    }
     if (isToolCallEventType("edit", event) || isToolCallEventType("write", event)) {
       const target = resolve(ctx.cwd, event.input.path);
       if (isInside(target, graphDir) && (!nodeDir || !isInside(target, nodeDir))) {
@@ -101,8 +129,20 @@ function loadGraphAgentDefs(): SubagentType[] {
   return defs;
 }
 
+export function normalizeGoal(raw: string): string {
+  let text = raw.trim();
+  if (
+    text.length >= 2 &&
+    ((text.startsWith("\"") && text.endsWith("\"")) ||
+      (text.startsWith("'") && text.endsWith("'")))
+  ) {
+    text = text.slice(1, -1).trim();
+  }
+  return text;
+}
+
 export function slugGoal(goal: string): string {
-  const words = goal
+  const words = normalizeGoal(goal)
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, " ")
     .trim()
@@ -216,7 +256,13 @@ function makeSubagentRunner(exec: Exec, ctx: ExtensionContext): GraphRunner {
 export default function graphExtension(pi: ExtensionAPI) {
   // Child-mode guard (§3.11): in a graph subagent, register ONLY the tool_call guard.
   if (process.env.PI_GRAPH_DIR) {
-    registerChildGuard(pi, process.env.PI_GRAPH_DIR, process.env.PI_GRAPH_NODE_DIR);
+    registerChildGuard(
+      pi,
+      process.env.PI_GRAPH_DIR,
+      process.env.PI_GRAPH_NODE_DIR,
+      process.env.PI_GRAPH_ROLE,
+      process.env.PI_GRAPH_VERDICT_PATH,
+    );
     return;
   }
 
@@ -254,7 +300,7 @@ export default function graphExtension(pi: ExtensionAPI) {
         ctx.ui.notify("Refused: /graph cannot run inside a subagent.", "error");
         return;
       }
-      const goal = args.trim();
+      const goal = normalizeGoal(args);
       if (!goal) {
         ctx.ui.notify("Usage: /graph <goal>", "warning");
         return;
@@ -462,7 +508,9 @@ export default function graphExtension(pi: ExtensionAPI) {
               "` (" +
               resultBranch.resultSha.slice(0, 7) +
               ")\nMerge when ready:\n  git merge --no-ff " +
-              resultBranch.branch;
+              resultBranch.branch +
+              "\nThen clean up graph branches:\n  /graph-clean " +
+              id;
             void pi.sendMessage(
               {
                 customType: "graph-done",
@@ -524,7 +572,9 @@ export default function graphExtension(pi: ExtensionAPI) {
       const content =
         renderAscii(snap) +
         "\n\nWindow: graph-" + id + "\nAttach: " + attachLine +
-        (snap.meta.result_sha ? "\nMerge:  git merge --no-ff graph/" + id + "/result" : "");
+        (snap.meta.result_sha
+          ? "\nMerge:  git merge --no-ff graph/" + id + "/result\nClean:  /graph-clean " + id
+          : "");
 
       pi.sendMessage(
         {
@@ -534,6 +584,41 @@ export default function graphExtension(pi: ExtensionAPI) {
           details: { graphId: id, status: snap.meta.status },
         },
         { triggerTurn: false },
+      );
+    },
+  });
+
+  // ---- /graph-clean [id] [--force] ----
+  pi.registerCommand("graph-clean", {
+    description: "Delete graph/<id>/* branches once graph/<id>/result is merged into HEAD (pass --force to delete unmerged).",
+    handler: async (args, ctx) => {
+      if (process.env.PI_SUBAGENT_TASK) {
+        ctx.ui.notify("Refused: /graph-clean cannot run inside a subagent.", "error");
+        return;
+      }
+      const repoDir = await resolveRepoRoot(ctx);
+      if (!repoDir) {
+        ctx.ui.notify("Not inside a git repository.", "error");
+        return;
+      }
+      const tokens = args.trim().split(/\s+/).filter(Boolean);
+      const force = tokens.includes("--force") || tokens.includes("-f");
+      const idArg = tokens.find((t) => t !== "--force" && t !== "-f");
+
+      const resolved = resolveGraphDir(repoDir, idArg);
+      if ("error" in resolved) {
+        ctx.ui.notify(resolved.error, "error");
+        return;
+      }
+
+      const res = cleanGraphBranches(repoDir, resolved.id, { force });
+      if (res.skippedReason) {
+        ctx.ui.notify(res.skippedReason, "warning");
+        return;
+      }
+      ctx.ui.notify(
+        "Deleted " + res.deleted.length + " branch(es) for " + resolved.id + ": " + res.deleted.join(", "),
+        "info",
       );
     },
   });

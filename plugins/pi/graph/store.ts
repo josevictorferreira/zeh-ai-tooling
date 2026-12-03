@@ -66,6 +66,7 @@ export interface NodeRecord {
   started_at: string | null;
   completed_at: string | null;
   input_tokens: number;
+  cache_read_tokens: number;
   output_tokens: number;
   estimated_cost: number;
 }
@@ -80,6 +81,7 @@ export interface SessionRecord {
   ended_at: string | null;
   outcome: string | null;
   input_tokens: number;
+  cache_read_tokens: number;
   output_tokens: number;
   cost: number;
 }
@@ -140,6 +142,7 @@ export interface CloseSessionPatch {
   ended_at: string;
   outcome: string;
   input_tokens?: number;
+  cache_read_tokens?: number;
   output_tokens?: number;
   cost?: number;
   session_file?: string | null;
@@ -203,6 +206,7 @@ CREATE TABLE IF NOT EXISTS nodes (
   started_at TEXT,
   completed_at TEXT,
   input_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
   output_tokens INTEGER NOT NULL DEFAULT 0,
   estimated_cost REAL NOT NULL DEFAULT 0
 );
@@ -216,6 +220,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   ended_at TEXT,
   outcome TEXT,
   input_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
   output_tokens INTEGER NOT NULL DEFAULT 0,
   cost REAL NOT NULL DEFAULT 0
 );
@@ -247,6 +252,7 @@ const NODE_PATCH_COLUMNS = new Set([
   "started_at",
   "completed_at",
   "input_tokens",
+  "cache_read_tokens",
   "output_tokens",
   "estimated_cost",
 ]);
@@ -311,6 +317,7 @@ function hydrateNode(row: Record<string, unknown>): NodeRecord {
     started_at: row.started_at == null ? null : String(row.started_at),
     completed_at: row.completed_at == null ? null : String(row.completed_at),
     input_tokens: Number(row.input_tokens),
+    cache_read_tokens: Number(row.cache_read_tokens ?? 0),
     output_tokens: Number(row.output_tokens),
     estimated_cost: Number(row.estimated_cost),
   };
@@ -327,6 +334,7 @@ function hydrateSession(row: Record<string, unknown>): SessionRecord {
     ended_at: row.ended_at == null ? null : String(row.ended_at),
     outcome: row.outcome == null ? null : String(row.outcome),
     input_tokens: Number(row.input_tokens),
+    cache_read_tokens: Number(row.cache_read_tokens ?? 0),
     output_tokens: Number(row.output_tokens),
     cost: Number(row.cost),
   };
@@ -367,11 +375,22 @@ function encodeNodePatch(patch: NodePatch): { sets: string[]; values: SQLInputVa
   return { sets, values };
 }
 
+function ensureSchemaMigrations(db: DatabaseSync): void {
+  for (const table of ["nodes", "sessions"] as const) {
+    const cols = db.prepare("PRAGMA table_info(" + table + ")").all() as Array<{ name: string }>;
+    if (cols.length === 0) continue; // table not created yet (before init)
+    if (!cols.some((c) => c.name === "cache_read_tokens")) {
+      db.exec("ALTER TABLE " + table + " ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0");
+    }
+  }
+}
+
 export function open(graphDir: string): Store {
   const dbPath = join(graphDir, "graph.db");
   const jsonPath = join(graphDir, "graph.json");
   const db = new DatabaseSync(dbPath);
   db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;");
+  ensureSchemaMigrations(db);
   return {
     db,
     graphDir,
@@ -765,6 +784,10 @@ export function closeSession(store: Store, id: string, patch: CloseSessionPatch)
       sets.push("input_tokens = ?");
       values.push(patch.input_tokens);
     }
+    if (patch.cache_read_tokens !== undefined) {
+      sets.push("cache_read_tokens = ?");
+      values.push(patch.cache_read_tokens);
+    }
     if (patch.output_tokens !== undefined) {
       sets.push("output_tokens = ?");
       values.push(patch.output_tokens);
@@ -787,15 +810,23 @@ export function closeSession(store: Store, id: string, patch: CloseSessionPatch)
       .prepare(
         `SELECT
           COALESCE(SUM(input_tokens), 0) AS input_tokens,
+          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
           COALESCE(SUM(output_tokens), 0) AS output_tokens,
           COALESCE(SUM(cost), 0) AS cost
          FROM sessions WHERE node_id = ?`,
       )
-      .get(existing.node_id) as { input_tokens: number; output_tokens: number; cost: number };
+      .get(existing.node_id) as {
+      input_tokens: number;
+      cache_read_tokens: number;
+      output_tokens: number;
+      cost: number;
+    };
 
     store.db
-      .prepare("UPDATE nodes SET input_tokens = ?, output_tokens = ?, estimated_cost = ? WHERE id = ?")
-      .run(totals.input_tokens, totals.output_tokens, totals.cost, existing.node_id);
+      .prepare(
+        "UPDATE nodes SET input_tokens = ?, cache_read_tokens = ?, output_tokens = ?, estimated_cost = ? WHERE id = ?",
+      )
+      .run(totals.input_tokens, totals.cache_read_tokens, totals.output_tokens, totals.cost, existing.node_id);
   });
   exportSnapshot(store);
 }

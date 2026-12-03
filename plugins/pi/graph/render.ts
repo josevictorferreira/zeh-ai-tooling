@@ -51,10 +51,12 @@ function summarizeCounts(snap: GraphSnapshot) {
   let needsHuman = 0;
   let totalCost = 0;
   let totalIn = 0;
+  let totalCacheRead = 0;
   let totalOut = 0;
   for (const n of snap.nodes) {
     totalCost += n.estimated_cost;
     totalIn += n.input_tokens;
+    totalCacheRead += n.cache_read_tokens ?? 0;
     totalOut += n.output_tokens;
   }
   for (const n of active) {
@@ -75,6 +77,7 @@ function summarizeCounts(snap: GraphSnapshot) {
     needsHuman,
     totalCost,
     totalIn,
+    totalCacheRead,
     totalOut,
   };
 }
@@ -83,10 +86,33 @@ function fmtCost(cost: number): string {
   return "$" + cost.toFixed(cost >= 1 ? 2 : 4);
 }
 
+export function fmtTokens(n: number): string {
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(2).replace(/\.?0+$/, "") + "M";
+  if (n >= 1_000) return (n / 1_000).toFixed(n >= 100_000 ? 0 : 1).replace(/\.0$/, "") + "k";
+  return String(n);
+}
+
+function fmtDurationSec(durSec: number): string {
+  const sec = Math.max(0, Math.round(durSec));
+  if (sec >= 3600) {
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    return h + "h" + m + "m";
+  }
+  if (sec >= 60) return Math.floor(sec / 60) + "m" + (sec % 60) + "s";
+  return sec + "s";
+}
+
+function truncate(text: string, maxLen: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  if (flat.length <= maxLen) return flat;
+  return flat.slice(0, Math.max(1, maxLen - 1)).trimEnd() + "…";
+}
+
 export function renderAscii(snap: GraphSnapshot): string {
   const { meta, nodes } = snap;
   const lines: string[] = [];
-  lines.push(meta.id + " [" + meta.status + "] — " + meta.goal);
+  lines.push(meta.id + " [" + meta.status + "] — " + truncate(meta.goal, 100));
   if (meta.base_branch || meta.result_sha) {
     const parts: string[] = [];
     if (meta.base_branch) parts.push("base: " + meta.base_branch + (meta.base_sha ? "@" + meta.base_sha.slice(0, 7) : ""));
@@ -97,7 +123,7 @@ export function renderAscii(snap: GraphSnapshot): string {
     "  settings: max_parallel=" + meta.max_parallel +
       " max_rework_depth=" + meta.max_rework_depth +
       " timeout=" + meta.node_timeout_min + "m" +
-      (meta.worktree_setup ? " setup=" + JSON.stringify(meta.worktree_setup) : ""),
+      (meta.worktree_setup ? " setup=" + JSON.stringify(truncate(meta.worktree_setup, 60)) : ""),
   );
 
   if (nodes.length === 0) {
@@ -126,11 +152,10 @@ export function renderAscii(snap: GraphSnapshot): string {
       if (n.commit_sha) parts.push("@" + n.commit_sha.slice(0, 7));
       if (n.started_at) {
         const endMs = n.completed_at ? Date.parse(n.completed_at) : Date.now();
-        const durSec = Math.max(0, Math.round((endMs - Date.parse(n.started_at)) / 1000));
-        parts.push(durSec >= 60 ? Math.floor(durSec / 60) + "m" + (durSec % 60) + "s" : durSec + "s");
+        parts.push(fmtDurationSec((endMs - Date.parse(n.started_at)) / 1000));
       }
       if (n.input_tokens > 0 || n.output_tokens > 0) {
-        parts.push(n.input_tokens + "in/" + n.output_tokens + "out");
+        parts.push(fmtTokens(n.input_tokens) + "in/" + fmtTokens(n.output_tokens) + "out");
       }
       if (n.estimated_cost > 0) {
         parts.push(fmtCost(n.estimated_cost));
@@ -150,6 +175,17 @@ export function renderAscii(snap: GraphSnapshot): string {
   if (c.waiting) summary.push(c.waiting + " waiting");
   if (c.failed) summary.push(c.failed + " failed");
   if (c.needsHuman) summary.push(c.needsHuman + " needs-human");
+  if (meta.approved_at) {
+    const endMs = meta.completed_at ? Date.parse(meta.completed_at) : Date.now();
+    summary.push(fmtDurationSec((endMs - Date.parse(meta.approved_at)) / 1000));
+  }
+  if (c.totalIn > 0 || c.totalOut > 0) {
+    const cachePct =
+      c.totalIn > 0 && c.totalCacheRead > 0
+        ? " (" + Math.round((c.totalCacheRead / c.totalIn) * 100) + "% cached)"
+        : "";
+    summary.push(fmtTokens(c.totalIn) + " in" + cachePct + " / " + fmtTokens(c.totalOut) + " out");
+  }
   if (c.totalCost > 0) summary.push(fmtCost(c.totalCost));
   lines.push("", "Progress: " + summary.join(" · "));
 

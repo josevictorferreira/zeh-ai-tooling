@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { plan } from "./scheduler.ts";
-import { readSessionUsage } from "./telemetry.ts";
+import { isLastAssistantEmptyStop, readSessionUsage } from "./telemetry.ts";
 import type { MetaRecord, NodeRecord } from "./store.ts";
 
 function makeMeta(overrides: Partial<MetaRecord> = {}): MetaRecord {
@@ -56,6 +56,7 @@ function makeNode(id: string, overrides: Partial<NodeRecord> = {}): NodeRecord {
     started_at: null,
     completed_at: null,
     input_tokens: 0,
+    cache_read_tokens: 0,
     output_tokens: 0,
     estimated_cost: 0,
     ...overrides,
@@ -137,7 +138,58 @@ test("readSessionUsage sums assistant usage from Pi session JSONL fixture", () =
       ].join("\n") + "\n",
       "utf8",
     );
-    assert.deepEqual(readSessionUsage(file), { inputTokens: 10414, outputTokens: 201, cost: 0.02 });
+    assert.deepEqual(readSessionUsage(file), {
+      inputTokens: 10414,
+      cacheReadTokens: 1000,
+      outputTokens: 201,
+      cost: 0.02,
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("isLastAssistantEmptyStop detects thinking-only empty stops", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-graph-empty-stop-"));
+  try {
+    const emptyFile = join(dir, "empty.jsonl");
+    writeFileSync(
+      emptyFile,
+      [
+        JSON.stringify({
+          type: "message",
+          message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", name: "bash" }] },
+        }),
+        JSON.stringify({
+          type: "message",
+          message: { role: "assistant", stopReason: "stop", content: [{ type: "thinking", thinking: "hmm..." }] },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    assert.equal(isLastAssistantEmptyStop(emptyFile), true);
+
+    const normalFile = join(dir, "normal.jsonl");
+    writeFileSync(
+      normalFile,
+      JSON.stringify({
+        type: "message",
+        message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Done." }] },
+      }) + "\n",
+      "utf8",
+    );
+    assert.equal(isLastAssistantEmptyStop(normalFile), false);
+
+    const errFile = join(dir, "err.jsonl");
+    writeFileSync(
+      errFile,
+      JSON.stringify({
+        type: "message",
+        message: { role: "assistant", stopReason: "error", content: [] },
+      }) + "\n",
+      "utf8",
+    );
+    assert.equal(isLastAssistantEmptyStop(errFile), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

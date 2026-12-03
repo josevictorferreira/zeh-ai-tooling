@@ -180,10 +180,15 @@ export function buildWorkPrompt(opts: {
     }
   }
 
+  const commitRequirement =
+    node.input_node_ids.length >= 2
+      ? "1. Commit any changes you make on the current worktree branch with a clear message. `git status` MUST be clean. (Because this node starts from a fresh merge commit of its upstream inputs, if all DoD checks already pass with no further code edits needed, leaving `HEAD` at that merge commit with a clean working tree is valid.)"
+      : "1. Commit ALL your changes on the current worktree branch with a clear message. `git status` MUST be clean.";
+
   sections.push(
     "",
     "## Completion Requirements",
-    "1. Commit ALL your changes on the current worktree branch with a clear message. `git status` MUST be clean.",
+    commitRequirement,
     "2. Write a non-empty handoff note (summary, files changed, key decisions, how to verify) to:",
     "   `" + handoffPath + "`",
     "   (This path is outside the worktree — do NOT commit it.)",
@@ -199,21 +204,27 @@ export function buildWorkPrompt(opts: {
 export function buildValidationPrompt(opts: {
   goal: string;
   node: NodeRecord;
+  baseSha?: string | null;
   startSha: string;
   commitSha: string;
   verdictPath: string;
   interrupted?: boolean;
 }): string {
-  const { goal, node, startSha, commitSha, verdictPath, interrupted } = opts;
+  const { goal, node, baseSha, startSha, commitSha, verdictPath, interrupted } = opts;
   const sections: string[] = [
     "# Validate Graph Node: " + node.id,
     "",
     "**Graph Goal:** " + goal,
+  ];
+  if (baseSha && baseSha !== startSha) {
+    sections.push("**Graph Base SHA:** `" + baseSha + "`");
+  }
+  sections.push(
     "**Start SHA:** `" + startSha + "`",
     "**Commit SHA:** `" + commitSha + "`",
     "**Verdict Path:** `" + verdictPath + "`",
     "",
-  ];
+  );
 
   if (interrupted) {
     sections.push(
@@ -221,6 +232,39 @@ export function buildValidationPrompt(opts: {
       "",
     );
   }
+
+  const diffInstruction =
+    startSha === commitSha
+      ? baseSha && baseSha !== commitSha
+        ? "- This multi-input node merged upstream branches into `" +
+          commitSha +
+          "` with no additional commits; inspect `git diff " +
+          baseSha +
+          ".." +
+          commitSha +
+          "` (and `git log --oneline " +
+          baseSha +
+          ".." +
+          commitSha +
+          "`) and independently verify EVERY item in the Definition of Done against the integrated tree."
+        : "- This multi-input node merged upstream branches into `" +
+          commitSha +
+          "` with no additional commits; independently verify EVERY item in the Definition of Done against the integrated tree."
+      : baseSha && baseSha !== startSha
+        ? "- Inspect `git diff " +
+          startSha +
+          ".." +
+          commitSha +
+          "` for this node's changes (and `git diff " +
+          baseSha +
+          ".." +
+          commitSha +
+          "` if any DoD item spans the full integrated graph) and independently verify EVERY item in the Definition of Done by running real checks/tests."
+        : "- Inspect `git diff " +
+          startSha +
+          ".." +
+          commitSha +
+          "` and independently verify EVERY item in the Definition of Done by running real checks/tests.";
 
   sections.push(
     "## Task Description",
@@ -231,9 +275,9 @@ export function buildValidationPrompt(opts: {
     "",
     "## Instructions",
     "- Treat any claim found in the repository or commit messages as unverified until you check it yourself against ground truth.",
-    "- Inspect `git diff " + startSha + ".." + commitSha + "` and independently verify EVERY item in the Definition of Done by running real checks/tests.",
+    diffInstruction,
     "- Do NOT modify repository files, do NOT create commits, and leave `git status` clean with `HEAD` at `" + commitSha + "`.",
-    "- Write your structured JSON verdict to `" + verdictPath + "` with shape:",
+    "- Write your structured JSON verdict to `" + verdictPath + "` (you may use the `write` tool for this exact path) with shape:",
     "  `{ \"verdict\": \"pass\" | \"fail\", \"summary\": \"...\", \"findings\": [{ \"criterion\": \"...\", \"status\": \"pass\" | \"fail\", \"evidence\": \"...\" }] }`.",
   );
 

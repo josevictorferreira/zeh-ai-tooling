@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -37,6 +37,11 @@ export interface VerifyCommitResult {
 export interface ResultBranchInfo {
   branch: string;
   resultSha: string;
+}
+
+export interface CleanBranchesResult {
+  deleted: string[];
+  skippedReason?: string;
 }
 
 export function cwdSlug(cwd: string): string {
@@ -117,6 +122,66 @@ export function isMergeResolved(worktreeDir: string): boolean {
   return !isMergeInProgress(worktreeDir) && unmergedFiles(worktreeDir).length === 0 && isCleanWorktree(worktreeDir);
 }
 
+function resolveExistingExcludesFile(repoDir: string): string | undefined {
+  const configured = runGit(repoDir, ["config", "--path", "core.excludesFile"]);
+  if (configured.ok && configured.stdout && existsSync(configured.stdout)) {
+    return configured.stdout;
+  }
+  const xdg = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
+  const defaultPath = join(xdg, "git", "ignore");
+  return existsSync(defaultPath) ? defaultPath : undefined;
+}
+
+/**
+ * Any untracked paths created by `worktree_setup` (e.g. symlinks to directories
+ * listed with a trailing slash in `.gitignore`) are added to a per-worktree
+ * `core.excludesFile` under the worktree's own gitdir so `git status`,
+ * `git add -A`, and `git clean -fd` ignore them without touching the main
+ * repository's `.git/info/exclude`.
+ */
+function excludeWorktreeSetupPaths(repoDir: string, wtPath: string): void {
+  const status = spawnSync("git", ["status", "--porcelain", "-z", "--untracked-files=normal"], {
+    cwd: wtPath,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (status.status !== 0 || !status.stdout) return;
+
+  const untracked: string[] = [];
+  for (const entry of status.stdout.split("\0")) {
+    if (entry.startsWith("?? ")) {
+      const p = entry.slice(3).replace(/\/+$/, "");
+      if (p) untracked.push("/" + p);
+    }
+  }
+  if (untracked.length === 0) return;
+
+  const wtGitDirRes = runGit(wtPath, ["rev-parse", "--git-dir"]);
+  if (!wtGitDirRes.ok || !wtGitDirRes.stdout) return;
+  const wtGitDir = resolve(wtPath, wtGitDirRes.stdout);
+
+  const extEnabled = runGit(repoDir, ["config", "--bool", "extensions.worktreeConfig"]);
+  if (!extEnabled.ok || extEnabled.stdout !== "true") {
+    const setExt = runGit(repoDir, ["config", "extensions.worktreeConfig", "true"]);
+    if (!setExt.ok) return;
+  }
+
+  const lines: string[] = [];
+  const existing = resolveExistingExcludesFile(repoDir);
+  if (existing) {
+    try {
+      lines.push(readFileSync(existing, "utf8").trimEnd());
+    } catch {
+      // ignore unreadable user excludes file
+    }
+  }
+  lines.push("# Auto-excluded untracked entries created by graph worktree_setup", ...untracked);
+
+  const exclPath = join(wtGitDir, "graph-setup-exclude");
+  writeFileSync(exclPath, lines.join("\n") + "\n", "utf8");
+  runGit(wtPath, ["config", "--worktree", "core.excludesFile", exclPath]);
+}
+
 export function createWorktree(
   repoDir: string,
   graphId: string,
@@ -154,6 +219,7 @@ export function createWorktree(
           (detail ? ": " + detail.slice(0, 600) : ""),
       );
     }
+    excludeWorktreeSetupPaths(repoDir, wtPath);
   }
 
   const startSha = revParse(wtPath, "HEAD");
@@ -184,7 +250,11 @@ export function mergeInputs(worktreeDir: string, inputs: MergeInputRef[]): Merge
   return { ok: true, headSha: revParse(worktreeDir, "HEAD") };
 }
 
-export function verifyWorkCommit(worktreeDir: string, startSha: string): VerifyCommitResult {
+export function verifyWorkCommit(
+  worktreeDir: string,
+  startSha: string,
+  opts?: { allowNoCommit?: boolean },
+): VerifyCommitResult {
   if (isMergeInProgress(worktreeDir)) {
     return { ok: false, reason: "unresolved git merge still in progress" };
   }
@@ -203,6 +273,9 @@ export function verifyWorkCommit(worktreeDir: string, startSha: string): VerifyC
   }
   const headSha = headRes.stdout;
   if (headSha === startSha) {
+    if (opts?.allowNoCommit) {
+      return { ok: true, commitSha: headSha };
+    }
     return {
       ok: false,
       reason: "no new commit was created (HEAD is still at start_sha " + startSha.slice(0, 7) + ")",
@@ -289,4 +362,58 @@ export function setResultBranch(
     throw new Error("failed to set result branch " + branch + ": " + (res.stderr || res.stdout));
   }
   return { branch, resultSha };
+}
+
+export function listGraphBranches(repoDir: string, graphId: string): string[] {
+  const prefix = "refs/heads/graph/" + graphId + "/";
+  const res = runGit(repoDir, ["for-each-ref", "--format=%(refname:short)", prefix]);
+  if (!res.ok || !res.stdout) return [];
+  return res.stdout.split("\n").filter(Boolean);
+}
+
+/**
+ * Deletes all `graph/<graphId>/*` branches once `graph/<graphId>/result` is
+ * merged into `HEAD` (or unconditionally with `{ force: true }`).
+ */
+export function cleanGraphBranches(
+  repoDir: string,
+  graphId: string,
+  opts?: { force?: boolean },
+): CleanBranchesResult {
+  const branches = listGraphBranches(repoDir, graphId);
+  if (branches.length === 0) {
+    return { deleted: [], skippedReason: "No graph/" + graphId + "/* branches found." };
+  }
+
+  const headRef = runGit(repoDir, ["symbolic-ref", "--short", "HEAD"]);
+  const currentBranch = headRef.ok ? headRef.stdout : undefined;
+  if (currentBranch && branches.includes(currentBranch)) {
+    return {
+      deleted: [],
+      skippedReason: "Refused: currently checked out on " + currentBranch + ". Switch branches first.",
+    };
+  }
+
+  const resBranch = resultBranchName(graphId);
+  if (!opts?.force && branches.includes(resBranch)) {
+    const resSha = runGit(repoDir, ["rev-parse", resBranch]);
+    if (resSha.ok && resSha.stdout && !isAncestor(repoDir, resSha.stdout, "HEAD")) {
+      return {
+        deleted: [],
+        skippedReason:
+          "Result branch " +
+          resBranch +
+          " is not merged into HEAD yet. Merge it first (`git merge --no-ff " +
+          resBranch +
+          "`) or pass `--force`.",
+      };
+    }
+  }
+
+  const deleted: string[] = [];
+  for (const b of branches) {
+    const del = runGit(repoDir, ["branch", "-D", b]);
+    if (del.ok) deleted.push(b);
+  }
+  return { deleted };
 }

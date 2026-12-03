@@ -39,6 +39,7 @@ function makeNode(overrides: Partial<NodeRecord> = {}): NodeRecord {
     started_at: null,
     completed_at: null,
     input_tokens: 0,
+    cache_read_tokens: 0,
     output_tokens: 0,
     estimated_cost: 0,
     ...overrides,
@@ -191,4 +192,33 @@ test("buildMergePrompt lists conflicts and resolve-only instructions", () => {
   assert.match(prompt, /src\/index\.ts/);
   assert.match(prompt, /Resolve-Only/i);
   assert.match(prompt, /git commit --no-edit/);
+});
+
+test("multi-input buildWorkPrompt allows no-commit and buildValidationPrompt includes baseSha", () => {
+  const sink = makeNode({
+    id: "integrate",
+    input_node_ids: ["a", "b"],
+    start_sha: "3333333333333333333333333333333333333333",
+    commit_sha: "3333333333333333333333333333333333333333",
+  });
+  const wp = buildWorkPrompt({
+    goal: "Ship feature",
+    node: sink,
+    handoffPath: sink.handoff_path!,
+    upstreamHandoffs: [],
+  });
+  assert.match(wp, /leaving `HEAD` at that merge commit with a clean working tree is valid/i);
+
+  const vp = buildValidationPrompt({
+    goal: "Ship feature",
+    node: sink,
+    baseSha: "0000000000000000000000000000000000000000",
+    startSha: sink.start_sha!,
+    commitSha: sink.commit_sha!,
+    verdictPath: sink.verdict_path!,
+  });
+  assert.match(vp, /Graph Base SHA.*0000000000000000000000000000000000000000/);
+  assert.match(vp, /git diff 0000000000000000000000000000000000000000\.\.3333333333333333333333333333333333333333/);
+  assert.match(vp, /use the `write` tool/i);
+  assert.equal(vp.includes("handoff.md"), false);
 });
