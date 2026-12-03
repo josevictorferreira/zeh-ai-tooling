@@ -122,7 +122,7 @@ export default function (pi: ExtensionAPI) {
     const t = r.task;
     const header = "subagent " + t.type + " \"" + t.title + "\" (" + shortId(t.id) + ") " + r.note +
       (t.lastStopReason === "error" ? " [stopReason: error]" : "") + (t.fellBack ? " [fell back to " + t.model + "]" : "") +
-      (t.retried ? " [retried once]" : "");
+      (t.retried ? " [retried]" : "");
     const result = r.fresh
       ? (await readResult(cwd, t.rootSessionId, t.id, HANDBACK_CAP)) ?? "(no result written)"
       : "(its last result was already delivered; subagent_check " + shortId(t.id) + " shows it again)";

@@ -69,12 +69,12 @@ The child's system prompt is a fixed base ("you are a subagent of type X launche
 
 ## Fallback model and retry
 
-Pi's own retry (`retry.*` in settings) runs first; `agent_settled` reports an error only after it gave up. The child then recovers once:
+Pi's own retry (`retry.*` in settings) runs first; `agent_settled` reports an error only after it gave up. The child then recovers:
 
-- With `fallbackModel` on the type, it switches itself (`pi.setModel`), records `fellBack`, and sends itself "the model was switched; continue the task".
-- Without one, it waits 30 s, records `retried`, and sends itself "retrying on the same model; continue the task". This covers transient gateway errors (503, connection resets).
+- With `fallbackModel` on the type, the first error makes it switch itself (`pi.setModel`), record `fellBack`, and send itself "the model was switched; continue the task".
+- Without one, or once it has switched, it waits 30 s, records `retried`, and sends itself "retrying on the same model; continue the task". It does so for up to 5 errors in a row; any request that succeeds starts the count over, so a long task survives an upstream that fails now and then (503, connection resets, an intermittent 404).
 
-The pane and partial work are kept. A second error is handed back to the parent like any result, tagged `[fell back to …]` or `[retried once]`.
+The pane and partial work are kept. The error after the last retry is handed back to the parent like any result, tagged `[fell back to …]` or `[retried]`.
 
 ## Files and environment
 

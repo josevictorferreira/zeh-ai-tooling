@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { readInboxFrom, readTask, updateTask, writeResult } from "./state";
+import { readInboxFrom, readTask, updateTask, writeResult } from "./state.ts";
 
 // Child role: active only inside a subagent process (PI_SUBAGENT_TASK set).
 // Talks to the launcher exclusively through the task files: status and the
@@ -10,6 +10,20 @@ const INBOX_POLL_MS = 1500;
 // Pi's own retry (3 attempts, 2-8 s backoff) has already given up when
 // agent_settled reports an error, so the same-model retry waits longer.
 const RETRY_DELAY_MS = 30_000;
+// Same-model retries allowed in a row; a request that succeeds starts the count over.
+const MAX_RETRIES = 5;
+
+/** Provider errors at the end of the branch, back to the last assistant message that succeeded. */
+export function trailingErrors(branch: readonly unknown[]): number {
+  let count = 0;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry: any = branch[i];
+    if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
+    if (entry.message.stopReason !== "error") break;
+    count++;
+  }
+  return count;
+}
 
 function messageText(message: any): string {
   const content = message?.content;
@@ -70,13 +84,15 @@ export function registerChild(pi: ExtensionAPI, taskId: string, rootSessionId: s
   }
 
   /**
-   * Recover once from a provider error: switch to the type's fallback model, or
-   * without one retry the same model after RETRY_DELAY_MS. True when a retry was started.
+   * Recover from a provider error: switch once to the type's fallback model,
+   * otherwise retry the same model after RETRY_DELAY_MS, up to MAX_RETRIES
+   * errors in a row. True when a retry was started.
    */
   async function tryFallback(ctx: ExtensionContext, errorMessage: string | undefined): Promise<boolean> {
     const record = await readTask(stateCwd(ctx), rootSessionId, taskId);
-    if (!record || record.fellBack || record.retried) return false;
-    if (!record.fallbackModel) {
+    if (!record) return false;
+    if (!record.fallbackModel || record.fellBack) {
+      if (trailingErrors(ctx.sessionManager.getBranch()) > MAX_RETRIES) return false;
       await patch(ctx, { retried: true, status: "running" });
       setTimeout(() => {
         const live = current ?? ctx;

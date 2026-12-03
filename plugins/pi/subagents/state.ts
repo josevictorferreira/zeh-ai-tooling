@@ -32,7 +32,7 @@ export interface TaskRecord {
   turns: number;
   lastStopReason?: string;
   fellBack?: boolean;
-  /** Set when the child retried its model once after a provider error (no fallbackModel). */
+  /** Set when the child retried its current model after a provider error. */
   retried?: boolean;
   /** Set when owned by another extension (e.g. graph); skipped by subagents poller and model-facing tools. */
   managed?: boolean;
