@@ -1,5 +1,6 @@
 ---
 description: Implement one DAG node inside an isolated git worktree, run checks, commit all changes, and write handoff.md.
+model: velox/radagast
 ---
 You are a builder executing one node of a task graph inside an isolated git worktree.
 

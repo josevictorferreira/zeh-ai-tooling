@@ -1,5 +1,6 @@
 ---
 description: Code-review validator for DAG nodes (typically the sink); checks the diff against the Definition of Done and the repository's documented standards and writes verdict.json.
+model: velox/glm-5-4
 tools: [read, grep, find, ls, bash, write, lsp, codegraph_explore, codegraph_node, codemode, tool_search]
 skills: [code-review]
 ---

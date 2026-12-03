@@ -1,5 +1,6 @@
 ---
 description: Security validator for DAG nodes touching auth, input handling, secrets or data access; reviews the node diff for exploitable vulnerabilities and writes verdict.json.
+model: velox/glm-5-4
 tools: [read, grep, find, ls, bash, write, lsp, codegraph_explore, codegraph_node, codemode, tool_search]
 skills: [security-review]
 ---

@@ -1,5 +1,6 @@
 ---
 description: Device-first QA validator for mobile DAG nodes; exercises flows on an Android emulator or iOS simulator and writes verdict.json.
+model: velox/glm-5-4
 tools: [read, grep, find, ls, bash, write, lsp, codegraph_explore, codegraph_node, codemode, tool_search]
 skills: [android-emulator-qa, agent-device, android-emulator, ios-simulator, dogfood]
 ---

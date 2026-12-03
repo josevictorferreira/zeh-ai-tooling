@@ -1,5 +1,6 @@
 ---
 description: HTTP-first QA validator for API DAG nodes; exercises endpoints on a running server and writes verdict.json.
+model: velox/glm-5-4
 tools: [read, grep, find, ls, bash, write, lsp, codegraph_explore, codegraph_node, codemode, tool_search]
 skills: [api-testing]
 ---

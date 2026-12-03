@@ -1,5 +1,6 @@
 ---
 description: Browser-first QA validator for web/UI DAG nodes; exercises flows in a real browser and writes verdict.json.
+model: velox/glm-5-4
 tools: [read, grep, find, ls, bash, write, lsp, codegraph_explore, codegraph_node, codemode, tool_search]
 skills: [browser-dev-cycle, adversarial-ux-test, agent-browser, exploratory-testing, agentic-browser-testing, a11y-debugging, debug-optimize-lcp, web-perf]
 ---
