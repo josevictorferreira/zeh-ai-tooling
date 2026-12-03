@@ -44,7 +44,14 @@ Built-in graph agent types (registered via `subagents/types.ts`'s `registerTypes
 | --- | --- | --- |
 | `builder` | Default `work_agent` (and merge conflict resolution) | All tools |
 | `validator` | Default `validator_agent` (independent diff/test verification) | `read, grep, find, ls, bash, write` (guarded to `verdict.json` only), `lsp, codegraph_explore, codegraph_node, codemode, tool_search` |
-| `web-qa` | Optional `validator_agent` for browser/UI nodes | Same as `validator` + Playwright/DevTools MCP tools, skills `browser-dev-cycle`, `adversarial-ux-test` |
+| `web-qa` | Optional `validator_agent` for browser/UI nodes | Same as `validator` + Playwright/DevTools MCP tools, skills `browser-dev-cycle`, `adversarial-ux-test`, `agent-browser`, `exploratory-testing`, `agentic-browser-testing`, `a11y-debugging`, `debug-optimize-lcp`, `web-perf` |
+| `mobile-qa` | Optional `validator_agent` for mobile UI nodes (Android emulator / iOS simulator) | Same as `validator`, skills `android-emulator-qa` (bundled), `agent-device`, `android-emulator`, `ios-simulator`, `dogfood` |
+| `api-qa` | Optional `validator_agent` for HTTP API nodes | Same as `validator`, skill `api-testing` |
+| `security-reviewer` | Optional `validator_agent` for nodes touching auth, input handling, secrets or data access | Same as `validator`, skill `security-review` |
+| `reviewer` | Optional `validator_agent` (typically on the sink) that also checks documented repo standards | Same as `validator`, skill `code-review` |
+| `debugger` | Optional `work_agent` for remediation nodes: root cause, regression test, fix | All tools, skills `systematic-debugging`, `test-driven-development`, `verification-before-completion` |
+
+Skill names resolve from `~/.pi/agent/skills/` (the catalog). A name that matches a directory under [`agent-skills/`](agent-skills/) resolves there instead: those skills ship with this extension, are not installed globally, and so are visible only to the agents that list them (`android-emulator-qa` → `mobile-qa`). `mobile-qa` needs `adb` and a running emulator on the host (or the `agent-device` CLI on `PATH`); it never installs tooling.
 
 ## Git, Worktrees, and Artifacts
 

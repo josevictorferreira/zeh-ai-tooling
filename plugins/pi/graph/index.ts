@@ -32,6 +32,8 @@ const EXT_ENTRY = fileURLToPath(import.meta.url);
 const CLI_PATH = join(EXT_DIR, "cli.ts");
 const SKILL_PATH = join(EXT_DIR, "skill", "SKILL.md");
 const AGENTS_DIR = join(EXT_DIR, "agents");
+// Skills shipped with this extension. Not installed globally, so only agents that list them can load them.
+const AGENT_SKILLS_DIR = join(EXT_DIR, "agent-skills");
 
 const BLOCKED_BASH_RE = /(?:graph\/cli\.ts|graph\.db|graph\.json)/i;
 
@@ -121,7 +123,7 @@ function loadGraphAgentDefs(): SubagentType[] {
       description: typeof fm.description === "string" ? fm.description.trim() : name + " graph agent",
       prompt: parsed.body.trim(),
       tools: toList(fm.tools),
-      skills: toList(fm.skills),
+      skills: toList(fm.skills)?.map((s) => (existsSync(join(AGENT_SKILLS_DIR, s)) ? join(AGENT_SKILLS_DIR, s) : s)),
       models: toList(fm.models ?? fm.model),
       fallbackModel: typeof fm.fallbackModel === "string" ? fm.fallbackModel.trim() : undefined,
     });
@@ -266,7 +268,7 @@ export default function graphExtension(pi: ExtensionAPI) {
     return;
   }
 
-  // Register graph-specific agent definitions (builder, validator, web-qa) into subagents registry.
+  // Register graph-specific agent definitions (agents/*.md) into subagents registry.
   const graphAgentDefs = loadGraphAgentDefs();
   if (graphAgentDefs.length > 0) {
     registerTypes(graphAgentDefs);

@@ -138,6 +138,12 @@ node /path/to/graph/cli.ts .agents/graphs/0001-auth escalate api-auth \
 - **`builder`** (default `work_agent`): general-purpose implementation inside an isolated worktree. Commits its work and writes `handoff.md`.
 - **`validator`** (default `validator_agent`): independent read/test verifier. Checks `git diff <start_sha>..<commit_sha>`, runs real checks, keeps the worktree clean, and writes `verdict.json`.
 - **`web-qa`**: pick as `validator_agent` for any node that changes browser UI, routes, forms, layouts, or client-side flows. It boots the app, exercises the flow in a real browser (`browser-dev-cycle` / `adversarial-ux-test`), verifies zero console/network errors, and writes `verdict.json`.
+- **`mobile-qa`**: pick as `validator_agent` for any node that changes mobile app screens, navigation or flows. It builds and installs the app, drives it on an Android emulator or iOS simulator, checks logs for crashes, and writes `verdict.json`. It needs a running emulator/simulator on the host; confirm one exists during planning, otherwise the node can only fail.
+- **`api-qa`**: pick as `validator_agent` for nodes that add or change HTTP endpoints. It boots the service and sends real requests (status, shape, headers, auth, invalid input).
+- **`security-reviewer`**: pick as `validator_agent` for nodes touching authentication, authorization, input handling, secrets, crypto or data access. It verifies the DoD and fails the node on a high-confidence vulnerability introduced by the diff.
+- **`reviewer`**: pick as `validator_agent` when a node (typically the integration sink) should also be held to the repository's documented coding standards, not just its DoD.
+- **`debugger`**: pick as `work_agent` for remediation nodes whose failure is a bug with an unclear cause (failing test, crash, wrong behavior). It finds the root cause, writes a regression test, then fixes. Keep `builder` for remediations that are just a missed DoD item.
+- A node has exactly one `validator_agent`. To apply two (for example `web-qa` and `security-reviewer`), add a follow-up node that takes the first as input.
 - Custom user agents from `~/.pi/agent/subagents/<name>.md` may also be used if listed in the kickoff prompt.
 
 ---
