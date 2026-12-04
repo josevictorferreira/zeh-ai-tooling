@@ -50,7 +50,7 @@ Built-in graph agent types (registered via `subagents/types.ts`'s `registerTypes
 | `security-reviewer` | Optional `validator_agent` for nodes touching auth, input handling, secrets or data access | Same as `validator`, skill `security-review` |
 | `reviewer` | Optional `validator_agent` (typically on the sink) that also checks documented repo standards | Same as `validator`, skill `code-review` |
 | `debugger` | Optional `work_agent` for remediation nodes: root cause, regression test, fix | All tools, skills `systematic-debugging`, `test-driven-development`, `verification-before-completion` |
-| `designer` | Optional `work_agent` for design nodes: UI/UX, web and mobile mockups, wireframes, infographics, design systems, visual assets | All tools, skills `frontend-design`, `wireframe`, `canvas-design`, `design-system`, `design-critique`, `mobile-ios-design`, `mobile-android-design`, `design-md`, `logo-design`, `agent-browser`, `a11y-debugging`, `vision-tools` |
+| `designer` | Optional `work_agent` for design nodes: UI/UX, web and mobile mockups, wireframes, infographics, design systems, visual assets | All tools, skills `frontend-design`, `wireframe`, `canvas-design`, `design-system`, `design-critique`, `mobile-ios-design`, `mobile-android-design`, `design-md`, `logo-design`, `agent-browser`, `a11y-debugging` |
 
 Default models are set in each agent's frontmatter: `builder` and the QA validators (`validator`, `web-qa`, `mobile-qa`, `api-qa`) run on `velox/glm-5-4`; `reviewer`, `security-reviewer`, `debugger` and `designer` run on `velox/radagast`. A node's `work_model` / `validator_model` replaces the default for that node.
 

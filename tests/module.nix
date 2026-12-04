@@ -53,7 +53,6 @@ let
     "cmd"
     "hermes"
     "rtk"
-    "ultimate-browsing"
     "browser-dev-cycle-node"
   ];
   failures =
