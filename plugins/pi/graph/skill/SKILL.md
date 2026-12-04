@@ -143,6 +143,7 @@ node /path/to/graph/cli.ts .agents/graphs/0001-auth escalate api-auth \
 - **`security-reviewer`**: pick as `validator_agent` for nodes touching authentication, authorization, input handling, secrets, crypto or data access. It verifies the DoD and fails the node on a high-confidence vulnerability introduced by the diff.
 - **`reviewer`**: pick as `validator_agent` when a node (typically the integration sink) should also be held to the repository's documented coding standards, not just its DoD.
 - **`debugger`**: pick as `work_agent` for remediation nodes whose failure is a bug with an unclear cause (failing test, crash, wrong behavior). It finds the root cause, writes a regression test, then fixes. Keep `builder` for remediations that are just a missed DoD item.
+- **`designer`**: pick as `work_agent` for nodes whose deliverable is design work: wireframes, web or mobile mockups, UI flows, infographics, icons or logos, a design system or tokens, or a UI that must meet a high visual bar. State the artifact format and target viewports in the DoD (e.g. "self-contained HTML mockups at 390×844 and 1440×900 under `design/`"). Pair it with `web-qa` or `mobile-qa` when the node changes running app UI.
 - A node has exactly one `validator_agent`. To apply two (for example `web-qa` and `security-reviewer`), add a follow-up node that takes the first as input.
 - Custom user agents from `~/.pi/agent/subagents/<name>.md` may also be used if listed in the kickoff prompt.
 
