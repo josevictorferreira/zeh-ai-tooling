@@ -58,7 +58,7 @@ Built-in graph agent types (registered via `subagents/types.ts`'s `registerTypes
 
 Agent frontmatter may also set `fallbackModel` (used when relaunching after a provider error; every bundled agent falls back to the other default model) and `requires` (shell commands `/graph-start` runs in the repo root; any non-zero exit blocks the start). `mobile-qa` requires `adb get-state || agent-device --version`.
 
-Default models are set in each agent's frontmatter: `builder`, `investigator` and the QA validators (`validator`, `web-qa`, `mobile-qa`, `api-qa`) run on `velox/glm-5-4`; `reviewer`, `security-reviewer`, `debugger` and `designer` run on `velox/radagast`. A node's `work_model` / `validator_model` replaces the default for that node.
+Default models are set in each agent's frontmatter: `builder` and the QA validators (`validator`, `web-qa`, `mobile-qa`, `api-qa`) run on `velox/glm-5-4`; `reviewer`, `security-reviewer`, `debugger` and `designer` run on `velox/radagast`; `investigator` runs on `velox/deepseek-v4-flash`. A node's `work_model` / `validator_model` replaces the default for that node.
 
 Skill names resolve from `~/.pi/agent/skills/` (the catalog). A name that matches a directory under [`agent-skills/`](agent-skills/) resolves there instead: those skills ship with this extension, are not installed globally, and so are visible only to the agents that list them (`android-emulator-qa` → `mobile-qa`). `mobile-qa` needs `adb` and a running emulator on the host (or the `agent-device` CLI on `PATH`); it never installs tooling.
 

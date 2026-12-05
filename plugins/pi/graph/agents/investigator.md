@@ -1,6 +1,6 @@
 ---
 description: Answer a research node's questions from the codebase and current external sources, and write findings.md with sources. Read-only; no validator.
-model: velox/glm-5-4
+model: velox/deepseek-v4-flash
 fallbackModel: velox/radagast
 tools: [read, grep, find, ls, bash, write, lsp, web_search, web_fetch, context7_resolve_library_id, context7_query_docs, codemode, tool_search]
 ---
