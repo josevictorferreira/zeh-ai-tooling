@@ -4,6 +4,7 @@ import {
   buildKickoffPrompt,
   buildMergePrompt,
   buildReplannerPrompt,
+  buildTimeWarning,
   buildValidationPrompt,
   buildWorkPrompt,
   parseVerdictJson,
@@ -20,6 +21,9 @@ function makeNode(overrides: Partial<NodeRecord> = {}): NodeRecord {
     validator_agent: "validator",
     work_model: null,
     validator_model: null,
+    validation_only: false,
+    research: false,
+    locks: [],
     state: "WORKING",
     remediates: null,
     remediated_by: null,
@@ -36,7 +40,13 @@ function makeNode(overrides: Partial<NodeRecord> = {}): NodeRecord {
     failure_phase: null,
     failure_class: null,
     failure_reason: null,
+    failed_from: null,
+    failure_notified_at: null,
     started_at: null,
+    deadline_from: null,
+    retry_after: null,
+    provider_errors: 0,
+    setup_started_at: null,
     completed_at: null,
     input_tokens: 0,
     cache_read_tokens: 0,
@@ -221,4 +231,58 @@ test("multi-input buildWorkPrompt allows no-commit and buildValidationPrompt inc
   assert.match(vp, /git diff 0000000000000000000000000000000000000000\.\.3333333333333333333333333333333333333333/);
   assert.match(vp, /use the `write` tool/i);
   assert.equal(vp.includes("handoff.md"), false);
+});
+
+test("node prompts carry plan path, scratch, cleanup, side effects and blocked path; validator prompt has no handoff", () => {
+  const node = makeNode();
+  const context = {
+    planPath: "/repo/.agents/graphs/0001/plan.md",
+    scratchDir: "/tmp/pi-graph/0001/n",
+    cleanupPath: "/repo/.agents/graphs/0001/nodes/n/cleanup.sh",
+    allowedSideEffects: "may create test users in realm X",
+  };
+  const work = buildWorkPrompt({
+    goal: "g", node, handoffPath: "/h/handoff.md", blockedPath: "/h/blocked.md", upstreamHandoffs: [], context,
+    interrupted: true, previousMessage: "halfway through the migration",
+  });
+  for (const needle of [context.planPath, context.scratchDir, context.cleanupPath, "realm X", "/h/blocked.md", "halfway through the migration"]) {
+    assert.ok(work.includes(needle), "work prompt lacks " + needle);
+  }
+  const val = buildValidationPrompt({
+    goal: "g", node, startSha: "a", commitSha: "b", verdictPath: "/v/verdict.json", context: { ...context, allowedSideEffects: null },
+  });
+  assert.ok(val.includes(context.planPath));
+  assert.ok(val.includes("none declared"));
+  assert.equal(val.includes("handoff"), false);
+});
+
+test("kickoff with a supplied plan skips brainstorming; time warning names the handoff/verdict path", () => {
+  const k = buildKickoffPrompt({
+    graphDir: "/g", cliPath: "/c.ts", skillPath: "/s.md", nodeBin: "node", goal: "x", availableAgents: ["builder"], planProvided: true,
+  });
+  assert.equal(/Load and follow the `brainstorming` skill/.test(k), false);
+  assert.match(k, /already written/);
+  assert.match(buildTimeWarning({ role: "work", minutesLeft: 12, handoffPath: "/h.md" }), /12 minutes.*\/h\.md/s);
+  assert.match(buildTimeWarning({ role: "research", minutesLeft: 3, handoffPath: "/f.md" }), /Stop researching.*\/f\.md.*## Sources/s);
+  assert.match(buildTimeWarning({ role: "validation", minutesLeft: 1, verdictPath: "/v.json" }), /1 minute .*\/v\.json/s);
+});
+
+test("replanner prompt for a crash offers retry and for a blocked node asks for a human", () => {
+  const crash = buildReplannerPrompt({
+    graphDir: "/g", cliPath: "/c.ts", nodeBin: "node",
+    node: makeNode({ state: "FAILED", failure_phase: "crash", failure_reason: "provider error: 404", commit_sha: "abc", start_sha: "s", failed_from: "WORKING" }),
+    lastSession: { role: "work", model: "velox/radagast", sessionFile: "/s.jsonl", outcome: "error", reason: "provider error: 404" },
+    downstreamNodes: [], atDepthLimit: false,
+  });
+  assert.match(crash, / retry /);
+  assert.match(crash, /velox\/radagast/);
+  assert.match(crash, /\/s\.jsonl/);
+  assert.match(crash, /work already committed/);
+  const blocked = buildReplannerPrompt({
+    graphDir: "/g", cliPath: "/c.ts", nodeBin: "node",
+    node: makeNode({ state: "NEEDS_HUMAN", failure_phase: "blocked", failure_reason: "realm i18n disabled" }),
+    downstreamNodes: [], atDepthLimit: false,
+  });
+  assert.match(blocked, /realm i18n disabled/);
+  assert.match(blocked, /--human/);
 });

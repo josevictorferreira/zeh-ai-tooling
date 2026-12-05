@@ -192,3 +192,31 @@ test("cli apply outside PLANNING fails; remediate, depth limit, escalate, update
     assert.equal(afterEsc.nodes.find((n: { id: string }) => n.id === "n1-fix1").state, "NEEDS_HUMAN");
   });
 });
+
+test("retry puts a crash-failed node back and log prints harness events", () => {
+  withGraph((graphDir) => {
+    const draft = join(graphDir, "draft.json");
+    writeFileSync(draft, JSON.stringify({ nodes: [{ id: "a", task_description: "Change the Android screen", definition_of_done: "Typecheck" }] }));
+    const applied = runCli([graphDir, "apply", draft]);
+    assert.equal(applied.code, 0, applied.stderr);
+    assert.match(applied.stderr, /note: .*mobile-qa/);
+
+    const store = open(graphDir);
+    patchMeta(store, { status: "RUNNING" });
+    transition(store, "a", "WAITING", "WORKING");
+    transition(store, "a", "WORKING", "FAILED", { failure_phase: "crash", failed_from: "WORKING" });
+    store.close();
+
+    assert.equal(runCli([graphDir, "retry", "a", "--work-model", "nope"]).code, 1);
+    const retried = runCli([graphDir, "retry", "a", "--work-model", "velox/radagast"]);
+    assert.equal(retried.code, 0, retried.stderr);
+    assert.match(retried.stdout, /WAITING again/);
+    const s2 = open(graphDir);
+    assert.equal(load(s2).nodes[0].work_model, "velox/radagast");
+    s2.close();
+
+    assert.match(runCli([graphDir, "log"]).stdout, /no harness events/);
+    writeFileSync(join(graphDir, "events.jsonl"), JSON.stringify({ ts: "2026-01-01T10:00:00.000Z", type: "launch", node: "a", role: "work" }) + "\n");
+    assert.match(runCli([graphDir, "log", "--tail", "5"]).stdout, /10:00:00 launch\s+a\s+role="work"/);
+  });
+});

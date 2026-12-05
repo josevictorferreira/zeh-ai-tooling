@@ -8,10 +8,11 @@ Design and decisions: [`.agents/specs/0004-graph/plan.md`](../.agents/specs/0004
 
 | Command | Does |
 | --- | --- |
-| `/graph <goal>` | Creates `.agents/graphs/NNNN-<slug>/` (`graph.db` in WAL mode, `graph.json`, `.gitignore`), kicks off interactive planning in the current Pi session, and points the planner at `skill/SKILL.md` and `cli.ts`. |
-| `/graph-start [id]` | Runs environment and DAG pre-flight checks. In `PLANNING`, renders the full topology and asks for confirmation (`Yes`/`No`) before transitioning to `RUNNING`. In `RUNNING` (resume after `/graph-stop` or Pi restart), skips confirmation and resumes immediately. |
-| `/graph-status [id]` | Prints the ASCII topology with per-node states, SHAs, elapsed times, tokens, cost, tmux attach command, and merge command when `DONE`. |
+| `/graph [--plan <file>] <goal>` | Creates `.agents/graphs/NNNN-<slug>/` (`graph.db` in WAL mode, `graph.json`, `.gitignore`; the slug is the first five content words of the goal, stop words dropped), kicks off interactive planning in the current Pi session, and points the planner at `skill/SKILL.md` and `cli.ts`. With `--plan`, the file is copied to `plan.md` and the planner skips brainstorming and goes straight to building the DAG. |
+| `/graph-start [id]` | Runs environment and DAG pre-flight checks (including each agent's `requires:` commands). In `PLANNING`, renders the full topology and asks for confirmation (`Yes`/`No`) before transitioning to `RUNNING`. In `RUNNING` (resume after `/graph-stop` or Pi restart), skips confirmation and resumes immediately. |
+| `/graph-status [id] [--log]` | Prints the ASCII topology with per-node states, SHAs, elapsed times, provider-reported tokens, cost (when non-zero), the session file of every running node, the tmux attach command, and the merge command when `DONE`. `--log` appends the last 40 harness events. |
 | `/graph-stop` | Stops the active harness loop cleanly (closing running panes and clearing `harness_pid`) while leaving `status: RUNNING` so `/graph-start` can resume from the last durable state. |
+| `/graph-merge [id]` | For a `DONE` graph: refuses on a dirty checkout, asks before merging into a branch other than the graph's base, runs `git merge --no-ff graph/<id>/result` (aborting on conflict), then deletes the graph's branches. |
 | `/graph-clean [id] [--force]` | Deletes all `graph/<id>/*` branches once `graph/<id>/result` is merged into `HEAD` (or unconditionally with `--force`). |
 
 No model-facing tools are registered. The planner/re-planner drives graph mutations strictly through the standalone CLI (`cli.ts`).
@@ -26,13 +27,15 @@ node plugins/pi/graph/cli.ts <graph-dir> <command> [args]
 
 | Command | Allowed state | Does |
 | --- | --- | --- |
-| `apply <file\|->` | `PLANNING` only | Declaratively replaces all nodes and settings in one transaction (idempotent). |
+| `apply <file\|->` | `PLANNING` only | Declaratively replaces all nodes and settings in one transaction (idempotent). Prints `note:` hints, e.g. a mobile node on the default validator. |
 | `validate` | Any | Runs DAG pre-flight checks (schema, acyclicity, single sink, known agents). |
 | `show [node]` | Any | Prints the full graph snapshot or one node (with sessions) as JSON. |
 | `render [--mermaid]` | Any | Prints the ASCII layer topology or a Mermaid flowchart. |
 | `update-node <id> <file>` | Node `WAITING` | Patches task description, DoD, agents, or models on a waiting node. |
 | `remediate <id> <file> --class implementation [--human]` | Node `FAILED` (or `NEEDS_HUMAN` with `--human`) | Atomically inserts remediation node `R`, copies inputs, rewires downstream inputs from `<id>` to `R`, increments `rework_depth` (enforcing `max_rework_depth`; `--human` resets depth to `0`). |
 | `escalate <id> --class spec\|implementation --reason "<text>"` | Node `FAILED` | Marks node `NEEDS_HUMAN`, pausing only its downstream branch. |
+| `retry <id> [--work-model M] [--validator-model M]` | Node `FAILED` with `failure_phase = crash` | Returns the node to where it failed (`VALIDATING`, or `WAITING` keeping its committed work) with fresh respawn/provider budgets; no new node, no rework depth. |
+| `log [--tail N] [--node id] [--json]` | Any | Prints the harness event log (`events.jsonl`). |
 
 Invoking `cli.ts` with `PI_SUBAGENT_TASK` set exits with code `2` before opening the database.
 
@@ -50,9 +53,12 @@ Built-in graph agent types (registered via `subagents/types.ts`'s `registerTypes
 | `security-reviewer` | Optional `validator_agent` for nodes touching auth, input handling, secrets or data access | Same as `validator`, skill `security-review` |
 | `reviewer` | Optional `validator_agent` (typically on the sink) that also checks documented repo standards | Same as `validator`, skill `code-review` |
 | `debugger` | Optional `work_agent` for remediation nodes: root cause, regression test, fix | All tools, skills `systematic-debugging`, `test-driven-development`, `verification-before-completion` |
+| `investigator` | Default `work_agent` of research nodes (`research: true`): answers questions from the code and current docs, writes `findings.md` with sources; read-only, no validator | `read, grep, find, ls, bash, write` (guarded to the node directory and scratch), `lsp, web_search, web_fetch, context7_resolve_library_id, context7_query_docs, codemode, tool_search` |
 | `designer` | Optional `work_agent` for design nodes: UI/UX, web and mobile mockups, wireframes, infographics, design systems, visual assets | All tools, skills `frontend-design`, `wireframe`, `canvas-design`, `design-system`, `design-critique`, `mobile-ios-design`, `mobile-android-design`, `design-md`, `logo-design`, `agent-browser`, `a11y-debugging` |
 
-Default models are set in each agent's frontmatter: `builder` and the QA validators (`validator`, `web-qa`, `mobile-qa`, `api-qa`) run on `velox/glm-5-4`; `reviewer`, `security-reviewer`, `debugger` and `designer` run on `velox/radagast`. A node's `work_model` / `validator_model` replaces the default for that node.
+Agent frontmatter may also set `fallbackModel` (used when relaunching after a provider error; every bundled agent falls back to the other default model) and `requires` (shell commands `/graph-start` runs in the repo root; any non-zero exit blocks the start). `mobile-qa` requires `adb get-state || agent-device --version`.
+
+Default models are set in each agent's frontmatter: `builder`, `investigator` and the QA validators (`validator`, `web-qa`, `mobile-qa`, `api-qa`) run on `velox/glm-5-4`; `reviewer`, `security-reviewer`, `debugger` and `designer` run on `velox/radagast`. A node's `work_model` / `validator_model` replaces the default for that node.
 
 Skill names resolve from `~/.pi/agent/skills/` (the catalog). A name that matches a directory under [`agent-skills/`](agent-skills/) resolves there instead: those skills ship with this extension, are not installed globally, and so are visible only to the agents that list them (`android-emulator-qa` → `mobile-qa`). `mobile-qa` needs `adb` and a running emulator on the host (or the `agent-device` CLI on `PATH`); it never installs tooling.
 
@@ -66,13 +72,30 @@ Skill names resolve from `~/.pi/agent/skills/` (the catalog). A name that matche
   - `graph.json` — atomic JSON snapshot exported on every mutation.
   - `plan.md` — planner-authored specification (never overwritten by CLI or harness).
   - `nodes/<node>/handoff.md` and `nodes/<node>/verdict.json` — builder handoff and independent validator verdict.
+  - `nodes/<node>/findings.md` — a research node's output (in place of `handoff.md`), quoted into its dependents' work prompts.
+  - `nodes/<node>/blocked.md` — written by a builder that finds the task impossible as specified; moves the node to `NEEDS_HUMAN`.
+  - `nodes/<node>/cleanup.sh` — commands a session registers to stop what it started; run and removed by the harness whenever a session of that node ends.
+  - `events.jsonl` — append-only harness log (launch, time warning, timeout, respawn + reason, provider backoff, setup, merge, cleanup, failure notice, done).
+- **Scratch:** each node gets `<tmpdir>/pi-graph/<graph-id>/<node>/` (`PI_GRAPH_SCRATCH`) for QA scripts, screenshots and logs.
 
 ## Safety & Failure Handling
 
-- **Unbiased validation:** Validators receive only the node's `definition_of_done`, `start_sha..commit_sha`, and `verdict.json` path — never the builder's `handoff.md` or prose. If a validator dirties the worktree or moves `HEAD`, the harness resets to `commit_sha` and respawns (up to 3 respawns).
-- **Child guardrails:** Every graph subagent loads `graph/index.ts` in child mode (`PI_GRAPH_DIR` set), blocking `write`/`edit` outside its own `nodes/<node>/` directory under `graphDir` and blocking `bash` access to `graph/cli.ts`, `graph.db`, or `graph.json`.
+- **Time budget per session:** `node_timeout_min` applies to each session (work, merge, validation) from its own launch, so a slow builder no longer eats the validator's time. At 80% the session gets a steer ("N minutes left: commit, write the handoff / verdict, stop"); at 100% it is closed and respawned, and the replacement prompt quotes the last message of the interrupted session. `started_at` is the node's real start and never resets.
+- **Telemetry:** a session's file is recorded on the first poll that reports it, token totals of running sessions are refreshed every minute, and timed-out sessions keep their file and usage. Every closed session stores a `reason`.
+- **Provider errors:** the child first retries in-session (see `subagents`). If the session still ends on a provider error, the harness relaunches after 30 s, 2 min and 5 min, switching to the agent's `fallbackModel`; these retries do not count against the two crash respawns. When they run out, the node fails with phase `crash` and the failure message names the error, model, session file and any committed work, and offers `retry`.
+- **Failure notices are sent once** (`failure_notified_at` is persisted), not again on every `/graph-start`.
+- **Background `worktree_setup`:** setup runs asynchronously; the node shows `(setting up)` and the harness keeps polling other nodes. A setup interrupted by a restart is redone.
+- **Exclusive resources:** nodes with a common `locks` entry never run concurrently.
+- **Validation-only nodes** (`validation_only: true`) merge their inputs and launch only the validator.
+- **Research nodes** (`research: true`, default agent `investigator`) take at most one input and must have a dependent. They skip `worktree_setup`, change no code and get no validator: the harness checks `findings.md` itself (non-empty, a `## Sources` section, and every backticked repo path exists), nudges once on a miss, then marks the node `DONE` at the commit it started from and discards the worktree. Dependents get the findings in their prompt.
+- **Builder blockers:** `blocked.md` sends the node to `NEEDS_HUMAN` (phase `blocked`) and the planner gets a `graph-failure` message, skipping a doomed validation.
+- **Host and remote side effects:** agents are told not to touch processes, devices, port mappings or caches they did not start, to register cleanup commands, and to change remote systems only within the plan's `allowed_side_effects` (passed into every node prompt).
+- **Graph children** run with `CODEGRAPH_DISABLE=1` (worktrees have no index) and without the `hindsight_retain` tool (unvalidated work must not become a stored lesson).
+
+- **Unbiased validation:** Validators receive only the node's `definition_of_done`, `start_sha..commit_sha`, and `verdict.json` path — never the builder's `handoff.md` or prose; the guard blocks reading any `handoff.md` under the graph directory, and `validate` rejects a DoD that mentions it. If a validator dirties the worktree or moves `HEAD`, the harness resets to `commit_sha` and respawns (up to 3 respawns).
+- **Child guardrails:** Every graph subagent loads `graph/index.ts` in child mode (`PI_GRAPH_DIR` set), blocking `write`/`edit` outside its own `nodes/<node>/` directory under `graphDir` and blocking `bash` commands that name `graph/cli.ts` or this graph's `graph.db` / `graph.json`. Validators may `write` only their verdict, the cleanup hook, and files under the scratch/temp directory; research sessions (`PI_GRAPH_ROLE=research`) only their node directory and the scratch/temp directory.
 - **Managed subagents:** Graph panes launch with `managed: true` and `PI_SUBAGENT_STATE_CWD = <repoRoot>` in tmux window `graph-<id>`, so `subagents`'s own poller and tools ignore them and never leak `subagent-result` messages into the planner.
-- **Re-planning on failure:** When a node reaches `FAILED`, the harness steers the planner session with a `graph-failure` message containing structured findings so the planner can `remediate` or `escalate` via the CLI.
+- **Re-planning on failure:** When a node reaches `FAILED`, the harness steers the planner session with a `graph-failure` message containing structured findings so the planner can `remediate`, `retry` (infrastructure failures) or `escalate` via the CLI.
 
 ## Tests
 

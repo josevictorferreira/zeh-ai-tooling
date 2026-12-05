@@ -36,8 +36,20 @@ export function plan(meta: MetaRecord, nodes: NodeRecord[], activeCount: number)
     )
     .sort((a, b) => a.id.localeCompare(b.id));
 
+  // A lock is held from WORKING through VALIDATING; nodes sharing one never overlap.
+  const held = new Set<string>();
+  for (const n of active) {
+    if (n.state === "WORKING" || n.state === "VALIDATING") for (const l of n.locks ?? []) held.add(l);
+  }
   const slots = Math.max(0, meta.max_parallel - activeCount);
-  const launch = ready.slice(0, slots);
+  const launch: NodeRecord[] = [];
+  for (const n of ready) {
+    if (launch.length >= slots) break;
+    const locks = n.locks ?? [];
+    if (locks.some((l) => held.has(l))) continue;
+    for (const l of locks) held.add(l);
+    launch.push(n);
+  }
   const stalled = activeCount === 0 && ready.length === 0 && active.length > 0;
 
   return { launch, done: false, stalled, terminalNodeId: terminal?.id };

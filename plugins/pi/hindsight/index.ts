@@ -27,6 +27,9 @@ const AUTO_RECALL = process.env.HINDSIGHT_AUTO_RECALL === "1";
 // Subagent panes (extensions/subagents) work on delegated prompts; those are
 // not the user's own prompts and must not be retained as memories.
 const IN_SUBAGENT = !!process.env.PI_SUBAGENT_TASK;
+// Graph nodes are unvalidated work in progress; a "lesson" stored before the
+// validator runs would outlive a failed or reworked node.
+const IN_GRAPH_NODE = !!process.env.PI_GRAPH_DIR;
 const AUTO_RECALL_MAX_TOKENS = 300;
 
 // Auto-retention filters: skip trivial prompts ("ok", "yes", "continue") and
@@ -539,8 +542,9 @@ export default function (pi: ExtensionAPI) {
   }));
 
   // --- Explicit memory store -------------------------------------------------
+  // Not offered to graph nodes (recall stays available): see IN_GRAPH_NODE.
 
-  pi.registerTool({
+  if (!IN_GRAPH_NODE) pi.registerTool({
     name: "hindsight_retain",
     label: "Store Memory",
     description:

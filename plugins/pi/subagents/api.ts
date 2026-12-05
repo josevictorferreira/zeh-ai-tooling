@@ -294,7 +294,7 @@ export async function sendToTask(
   deps: SubagentDeps,
   taskId: string,
   message: string,
-  opts?: { stateCwd?: string; root?: string },
+  opts?: { stateCwd?: string; root?: string; steer?: boolean },
 ): Promise<TaskRecord> {
   const { ctx } = deps;
   const stateCwd = opts?.stateCwd ?? defaultStateCwd(ctx);
@@ -304,7 +304,7 @@ export async function sendToTask(
   if (isTerminal(record.status)) {
     throw new Error("subagent " + shortId(record.id) + " is " + record.status + "; launch a new one instead");
   }
-  await appendInbox(stateCwd, root, record.id, message);
+  await appendInbox(stateCwd, root, record.id, message, { steer: opts?.steer });
   return record;
 }
 

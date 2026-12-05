@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { checkDag, discoverAgentNames } from "./preflight.ts";
+import { formatEvent, readEvents } from "./events.ts";
+import { checkDag, discoverAgentNames, lintDag } from "./preflight.ts";
 import { renderAscii, renderMermaid } from "./render.ts";
 import {
   applyGraph,
@@ -10,6 +11,7 @@ import {
   open,
   patchNode,
   remediate,
+  retryNode,
   type FailureClass,
   type GraphDraft,
   type NodePatch,
@@ -33,6 +35,8 @@ const COMMANDS = new Set([
   "update-node",
   "remediate",
   "escalate",
+  "retry",
+  "log",
 ]);
 
 function die(message: string, code = 1): never {
@@ -142,6 +146,10 @@ function strFlag(flags: Record<string, string | boolean>, name: string): string 
   return typeof v === "string" ? v : undefined;
 }
 
+function printNotes(notes: string[]): void {
+  for (const n of notes) process.stderr.write("note: " + n + "\n");
+}
+
 function assertAgentKnown(role: string, name: string | undefined, known: ReadonlySet<string>): void {
   if (name !== undefined && !known.has(name)) {
     die("unknown " + role + " \"" + name + "\" (known: " + [...known].sort().join(", ") + ")");
@@ -158,7 +166,7 @@ function main(): void {
   const parsed = parseArgs(process.argv.slice(2));
   if (!parsed.command) {
     die(
-      "usage: cli.ts <graph-dir> <apply|validate|show|render|update-node|remediate|escalate> [args...]",
+      "usage: cli.ts <graph-dir> <apply|validate|show|render|update-node|remediate|escalate|retry|log> [args...]",
     );
   }
 
@@ -182,6 +190,7 @@ function main(): void {
         }
         applyGraph(store, raw);
         process.stdout.write(renderAscii(load(store)) + "\n");
+        printNotes(lintDag(raw.nodes));
         break;
       }
 
@@ -201,6 +210,7 @@ function main(): void {
           process.exit(1);
         }
         process.stdout.write("OK (" + snap.nodes.filter((n) => !n.remediated_by).length + " active nodes, terminal: " + check.terminalNodeId + ")\n");
+        printNotes(lintDag(snap.nodes));
         break;
       }
 
@@ -252,6 +262,12 @@ function main(): void {
           if (typeof obj.validator_model === "string" || obj.validator_model === null) {
             patch.validator_model = obj.validator_model;
           }
+          if (typeof obj.validation_only === "boolean") patch.validation_only = obj.validation_only;
+          if (typeof obj.research === "boolean") patch.research = obj.research;
+          if (Array.isArray(obj.locks)) {
+            if (obj.locks.some((l) => typeof l !== "string" || !l.trim())) die("locks must be an array of non-empty strings");
+            patch.locks = obj.locks as string[];
+          }
         }
 
         const taskFile = strFlag(parsed.flags, "task-file");
@@ -274,6 +290,9 @@ function main(): void {
 
         if (Object.keys(patch).length === 0) {
           die("update-node requires a JSON patch file or at least one field flag");
+        }
+        if (patch.definition_of_done && /handoff\.md/i.test(patch.definition_of_done)) {
+          die("definition_of_done must not mention handoff.md (validators never see the handoff)");
         }
         const known = discoverAgentNames();
         assertAgentKnown("work_agent", patch.work_agent, known);
@@ -362,6 +381,38 @@ function main(): void {
         }
         escalate(store, nodeId, { failureClass, reason });
         process.stdout.write(renderAscii(load(store)) + "\n");
+        break;
+      }
+
+      case "retry": {
+        const nodeId = parsed.positionals[0];
+        if (!nodeId) die("retry requires <node-id>");
+        const workModel = strFlag(parsed.flags, "work-model");
+        const valModel = strFlag(parsed.flags, "validator-model");
+        for (const m of [workModel, valModel]) {
+          if (m !== undefined && m.indexOf("/") <= 0) die("model \"" + m + "\" must be \"provider/id\"");
+        }
+        const node = retryNode(store, nodeId, { work_model: workModel, validator_model: valModel });
+        process.stdout.write("Node " + nodeId + " is " + node.state + " again; the running harness picks it up on its next tick.\n");
+        process.stdout.write(renderAscii(load(store)) + "\n");
+        break;
+      }
+
+      case "log": {
+        const tailFlag = strFlag(parsed.flags, "tail");
+        const tail = tailFlag === undefined ? 50 : Number.parseInt(tailFlag, 10);
+        if (!Number.isInteger(tail) || tail < 0) die("--tail must be a non-negative integer");
+        const nodeFilter = strFlag(parsed.flags, "node");
+        let events = readEvents(graphDir);
+        if (nodeFilter) events = events.filter((e) => e.node === nodeFilter);
+        if (tail > 0) events = events.slice(-tail);
+        if (parsed.flags.json) {
+          for (const e of events) process.stdout.write(JSON.stringify(e) + "\n");
+        } else if (events.length === 0) {
+          process.stdout.write("(no harness events yet)\n");
+        } else {
+          for (const e of events) process.stdout.write(formatEvent(e) + "\n");
+        }
         break;
       }
 

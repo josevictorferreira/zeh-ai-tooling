@@ -112,7 +112,7 @@ function truncate(text: string, maxLen: number): string {
 export function renderAscii(snap: GraphSnapshot): string {
   const { meta, nodes } = snap;
   const lines: string[] = [];
-  lines.push(meta.id + " [" + meta.status + "] — " + truncate(meta.goal, 100));
+  lines.push(meta.id + " [" + meta.status + "] — " + truncate(meta.summary?.trim() || meta.goal, 100));
   if (meta.base_branch || meta.result_sha) {
     const parts: string[] = [];
     if (meta.base_branch) parts.push("base: " + meta.base_branch + (meta.base_sha ? "@" + meta.base_sha.slice(0, 7) : ""));
@@ -144,8 +144,14 @@ export function renderAscii(snap: GraphSnapshot): string {
       const valSpec = n.validator_model ? n.validator_agent + ":" + n.validator_model : n.validator_agent;
       const parts: string[] = [
         "  " + BADGE[n.state] + " " + n.id,
-        "(" + workSpec + "/" + valSpec + ")",
+        n.validation_only
+          ? "(validate-only/" + valSpec + ")"
+          : n.research
+            ? "(research:" + workSpec + ", no validator)"
+            : "(" + workSpec + "/" + valSpec + ")",
       ];
+      if (n.locks && n.locks.length > 0) parts.push("{locks: " + n.locks.join(", ") + "}");
+      if (n.state === "WORKING" && n.setup_started_at) parts.push("(setting up)");
       if (n.input_node_ids.length > 0) parts.push("<- " + n.input_node_ids.join(", "));
       if (n.remediates) parts.push("[remediates " + n.remediates + ", depth " + n.rework_depth + "/" + n.max_rework_depth + "]");
       if (n.remediated_by) parts.push("(remediated by " + n.remediated_by + ")");
@@ -184,7 +190,7 @@ export function renderAscii(snap: GraphSnapshot): string {
       c.totalIn > 0 && c.totalCacheRead > 0
         ? " (" + Math.round((c.totalCacheRead / c.totalIn) * 100) + "% cached)"
         : "";
-    summary.push(fmtTokens(c.totalIn) + " in" + cachePct + " / " + fmtTokens(c.totalOut) + " out");
+    summary.push(fmtTokens(c.totalIn) + " in" + cachePct + " / " + fmtTokens(c.totalOut) + " out (provider-reported)");
   }
   if (c.totalCost > 0) summary.push(fmtCost(c.totalCost));
   lines.push("", "Progress: " + summary.join(" · "));
@@ -242,7 +248,10 @@ export function renderMarkdown(snap: GraphSnapshot): string {
   );
   lines.push(
     "- **Progress:** " + c.done + "/" + c.activeTotal + " done" +
-      (c.totalIn || c.totalOut ? " (" + c.totalIn + " in / " + c.totalOut + " out tokens, " + fmtCost(c.totalCost) + ")" : ""),
+      (c.totalIn || c.totalOut
+        ? " (" + c.totalIn + " in / " + c.totalOut + " out provider-reported tokens" +
+          (c.totalCost > 0 ? ", " + fmtCost(c.totalCost) : "") + ")"
+        : ""),
   );
   lines.push("");
 
@@ -297,7 +306,8 @@ export function renderMarkdown(snap: GraphSnapshot): string {
     }
     if (n.input_tokens || n.output_tokens || n.estimated_cost) {
       lines.push(
-        "- **Usage:** " + n.input_tokens + " in / " + n.output_tokens + " out (" + fmtCost(n.estimated_cost) + ")",
+        "- **Usage:** " + n.input_tokens + " in / " + n.output_tokens + " out" +
+          (n.estimated_cost > 0 ? " (" + fmtCost(n.estimated_cost) + ")" : ""),
       );
     }
     lines.push("");
@@ -330,7 +340,8 @@ export function renderWidgetLines(snap: GraphSnapshot): string[] {
   for (const n of active) {
     if (n.state === "WORKING" || n.state === "VALIDATING" || n.state === "FAILED" || n.state === "NEEDS_HUMAN") {
       const extra = n.failure_reason ? " — " + n.failure_reason.split("\n")[0].slice(0, 60) : "";
-      lines.push("  " + BADGE[n.state] + " " + n.id + " (" + n.state.toLowerCase() + ")" + extra);
+      const label = n.state === "WORKING" && n.setup_started_at ? "setting up" : n.state.toLowerCase();
+      lines.push("  " + BADGE[n.state] + " " + n.id + " (" + label + ")" + extra);
     }
   }
   return lines;

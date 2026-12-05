@@ -15,7 +15,9 @@ import {
   open,
   patchMeta,
   patchNode,
+  patchSession,
   remediate,
+  retryNode,
   transition,
   type NodeState,
 } from "./store.ts";
@@ -344,4 +346,72 @@ test("open migrates legacy DB without cache_read_tokens and closeSession rolls u
       migrated.close();
     }
   });
+});
+
+test("retryNode returns a crash-failed node to where it failed without new nodes or rework depth", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-graph-retry-"));
+  try {
+    const store = init(dir, { id: "0001-demo", goal: "Retry" });
+    applyGraph(store, {
+      nodes: [
+        { id: "a", task_description: "t", definition_of_done: "d" },
+        { id: "b", task_description: "t", definition_of_done: "d" },
+        { id: "c", input_node_ids: ["a", "b"], task_description: "t", definition_of_done: "d" },
+      ],
+    });
+    patchMeta(store, { status: "RUNNING" });
+    transition(store, "a", "WAITING", "WORKING", { start_sha: "s1" });
+    transition(store, "a", "WORKING", "FAILED", { failure_phase: "crash", failed_from: "WORKING", commit_sha: "c1", respawns: 2 });
+    transition(store, "b", "WAITING", "WORKING", { start_sha: "s2" });
+    transition(store, "b", "WORKING", "VALIDATING", { commit_sha: "c2" });
+    transition(store, "b", "VALIDATING", "FAILED", { failure_phase: "crash", failed_from: "VALIDATING", provider_errors: 3 });
+
+    const a = retryNode(store, "a", { work_model: "p/m" });
+    assert.equal(a.state, "WAITING");
+    assert.equal(a.commit_sha, "c1");
+    assert.equal(a.respawns, 0);
+    assert.equal(a.work_model, "p/m");
+    assert.equal(a.failure_phase, null);
+    const b = retryNode(store, "b");
+    assert.equal(b.state, "VALIDATING");
+    assert.equal(b.provider_errors, 0);
+    assert.equal(load(store).nodes.length, 3);
+
+    assert.throws(() => retryNode(store, "c"), /must be FAILED|requires node "c" to be FAILED/);
+    transition(store, "a", "WAITING", "WORKING");
+    transition(store, "a", "WORKING", "FAILED", { failure_phase: "validation" });
+    assert.throws(() => retryNode(store, "a"), /only for infrastructure failures/);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("applyGraph stores summary, allowed_side_effects, validation_only and locks; patchSession rolls up usage", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-graph-fields-"));
+  try {
+    const store = init(dir, { id: "0001-demo", goal: "Fields" });
+    applyGraph(store, {
+      settings: { summary: "Fix account screen", allowed_side_effects: "may create test users in realm acely" },
+      nodes: [
+        { id: "a", task_description: "t", definition_of_done: "d", locks: ["android-emulator"] },
+        { id: "qa", input_node_ids: ["a"], task_description: "t", definition_of_done: "d", validation_only: true },
+      ],
+    });
+    const snap = load(store);
+    assert.equal(snap.meta.summary, "Fix account screen");
+    assert.equal(snap.meta.allowed_side_effects, "may create test users in realm acely");
+    assert.deepEqual(snap.nodes[0].locks, ["android-emulator"]);
+    assert.equal(snap.nodes[1].validation_only, true);
+    assert.equal(snap.nodes[0].validation_only, false);
+
+    insertSession(store, { id: "s1", node_id: "a", role: "work", started_at: "2026-01-01T00:00:00Z" });
+    patchSession(store, "s1", { session_file: "/x.jsonl", input_tokens: 40, output_tokens: 5 });
+    const node = load(store).nodes[0];
+    assert.equal(node.sessions[0].session_file, "/x.jsonl");
+    assert.equal(node.input_tokens, 40);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

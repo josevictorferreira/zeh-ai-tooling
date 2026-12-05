@@ -75,6 +75,20 @@ node /path/to/graph/cli.ts .agents/graphs/0001-auth escalate api-auth \
   --class spec --reason "DoD requires OAuth credentials not present in the repo"
 ```
 
+### `retry <failed-id> [--work-model M] [--validator-model M]` (node `FAILED` with `failure_phase = crash`)
+Puts a node that failed for an infrastructure reason (provider/model error, timeout, pane crash)
+back where it failed: `VALIDATING` if it failed during validation, otherwise `WAITING` (its next
+work session builds on any work it already committed). Creates no node and does not consume
+rework depth. Pass a model when the current one is failing.
+
+```sh
+node /path/to/graph/cli.ts .agents/graphs/0001-auth retry api-auth --work-model velox/glm-5-4
+```
+
+### `log [--tail N] [--node <id>] [--json]` (allowed in any state)
+Prints the harness event log (`events.jsonl`): launches, warnings, timeouts, respawns and their
+reasons, merges, cleanups, failures. Read it before digging through child session files.
+
 ---
 
 ## 2. `graph.draft.json` Shape
@@ -85,7 +99,9 @@ node /path/to/graph/cli.ts .agents/graphs/0001-auth escalate api-auth \
     "max_parallel": 4,
     "max_rework_depth": 2,
     "node_timeout_min": 90,
-    "worktree_setup": null
+    "worktree_setup": null,
+    "summary": "Users can log in with JWT auth",
+    "allowed_side_effects": null
   },
   "nodes": [
     {
@@ -109,6 +125,14 @@ node /path/to/graph/cli.ts .agents/graphs/0001-auth escalate api-auth \
       "input_node_ids": ["api-auth"],
       "task_description": "Wire routes into server entry point and run the full end-to-end suite against plan.md.",
       "definition_of_done": "Every item in plan.md's Definition of Done passes on the integrated tree."
+    },
+    {
+      "id": "api-qa",
+      "input_node_ids": ["integrate-and-verify"],
+      "validation_only": true,
+      "validator_agent": "api-qa",
+      "task_description": "Exercise /login and /me against a running server.",
+      "definition_of_done": "1. POST /login with valid credentials returns 200 + token. 2. GET /me without a token returns 401."
     }
   ]
 }
@@ -119,6 +143,13 @@ node /path/to/graph/cli.ts .agents/graphs/0001-auth escalate api-auth \
 - `task_description` and `definition_of_done`: non-empty.
 - `input_node_ids`: every entry must reference an existing node id; no self-references, no duplicates, no cycles.
 - **Single sink**: exactly one node has no downstream consumers. Its commit becomes `graph/<id>/result`.
+- `definition_of_done` MUST NOT mention `handoff.md`: validators never see the handoff (reading it is blocked), so every item must be checkable from the code and real commands. `validate` rejects it.
+- Task text must not point at untracked files by repo-relative path (e.g. `.agents/graphs/<id>/plan.md`): worktrees only contain files committed at `base_sha`. Every node prompt already carries the absolute path of `plan.md`.
+- `summary`: optional one-line summary of the goal. Node prompts and `/graph-status` show it instead of the user's raw goal text.
+- `allowed_side_effects`: optional text naming the external side effects nodes may cause (e.g. `"may create test users named qa-<node>-* in Keycloak realm acely-dev"`). It is passed into every node prompt; without it, agents are told not to change remote systems.
+- `validation_only` (node): no work session. The harness merges the node's inputs and launches only its `validator_agent` on the merged tree. Needs at least one input. Use it for final cross-cutting QA instead of launching a builder just to "verify".
+- `research` (node): a read-only research node run by `investigator` (the default `work_agent` when `research` is true). It answers its `task_description` questions in `findings.md`, changes no code and has no validator: the harness checks the file mechanically (non-empty, `## Sources`, cited repo paths exist). Its dependents get the findings in their prompt. At most one input, at least one dependent, never the sink, never `validation_only`. Write the DoD as the list of questions the findings must answer.
+- `locks` (node): names of exclusive resources (e.g. `["android-emulator"]`). Two nodes sharing a lock never run at the same time, whatever `max_parallel` says. Give every node that drives the emulator, a browser profile or a fixed port the same lock.
 - `worktree_setup`: optional shell command run in every fresh worktree (e.g. `"bun install"` or `"npm ci"`). Remember that fresh git worktrees do NOT contain untracked files like `node_modules` or `.env`. Any untracked files/symlinks created by `worktree_setup` (including symlinks to directories ignored with a trailing `/` in `.gitignore`) are automatically excluded per-worktree by the harness — never ask builders to edit `.git/info/exclude`.
 
 ---
@@ -127,9 +158,11 @@ node /path/to/graph/cli.ts .agents/graphs/0001-auth escalate api-auth \
 
 1. **One reviewable change per node.** Each node produces one coherent commit (or small stack of commits) in its own worktree and is validated independently. Avoid giant monolithic nodes and avoid micro-nodes that edit 2 lines.
 2. **Parallelize independent tracks.** Split independent modules/layers into parallel branches that touch disjoint files to minimize merge conflicts.
-3. **Always finish with a single integration sink.** When parallel branches converge, add a final sink node whose `input_node_ids` list all converging branches and whose `definition_of_done` explicitly verifies every item in `plan.md`'s Definition of Done. Multi-input nodes may complete without creating an extra commit if the merged tree already passes every DoD check.
+3. **Always finish with a single integration sink.** When parallel branches converge, add a final sink node whose `input_node_ids` list all converging branches and whose `definition_of_done` explicitly verifies every item in `plan.md`'s Definition of Done. Multi-input nodes may complete without creating an extra commit if the merged tree already passes every DoD check. A node has ONE validator: if the end of the graph needs both a code review and device/browser/API QA, make the sink a `reviewer` node and add a `validation_only` QA node after it (or the other way round) — never ask one validator for both.
 4. **Make every `definition_of_done` concrete and executable — and verify baseline commands first.** Avoid vague criteria like "works well" or "clean code". Before baking any test, lint, or typecheck command into a node's DoD, run that exact command once on `HEAD` during planning: if unrelated pre-existing tests fail on `base_sha`, scope the DoD command (e.g. `-k ...` or specific test paths) or document the exact baseline exclusion so builders and validators don't burn turns investigating pre-existing failures.
 5. **Never put graph topology in `plan.md`.** `plan.md` holds WHAT is built and HOW it is accepted (`Goal`, `Scope`, `Decisions`, `Definition of Done`). Topology, agents, and models belong ONLY in `graph.draft.json`.
+6. **Builder DoD items are headless; live QA belongs to a QA validator.** Items a builder must satisfy are checks it can run in its worktree: typecheck, tests, lint, build. Device, browser and live-service checks ("on the emulator", "in a browser", "against the live realm") go in the DoD of a node whose `validator_agent` is `mobile-qa`, `web-qa` or `api-qa`. Builders that do live QA spend most of their time fighting the environment, and the validator repeats it anyway. `apply` and `validate` print a `note:` when a DoD looks like this.
+7. **Research before building only when it changes how a node is built.** If the answer could change the DAG's shape (which nodes exist, what they touch), research during planning yourself — you may launch a `researcher` or `explorer` subagent — before writing the draft. If it only informs how one node is implemented (an SDK's retry behavior, a library's current API, where all callers of X live), add a `research: true` node as that node's input, so the research runs in parallel with other work. Do not add research nodes for things a builder finds by reading the code it changes.
 
 ---
 
@@ -138,14 +171,16 @@ node /path/to/graph/cli.ts .agents/graphs/0001-auth escalate api-auth \
 - **`builder`** (default `work_agent`): general-purpose implementation inside an isolated worktree. Commits its work and writes `handoff.md`.
 - **`validator`** (default `validator_agent`): independent read/test verifier. Checks `git diff <start_sha>..<commit_sha>`, runs real checks, keeps the worktree clean, and writes `verdict.json`.
 - **`web-qa`**: pick as `validator_agent` for any node that changes browser UI, routes, forms, layouts, or client-side flows. It boots the app, exercises the flow in a real browser (`browser-dev-cycle` / `adversarial-ux-test`), verifies zero console/network errors, and writes `verdict.json`.
-- **`mobile-qa`**: pick as `validator_agent` for any node that changes mobile app screens, navigation or flows. It builds and installs the app, drives it on an Android emulator or iOS simulator, checks logs for crashes, and writes `verdict.json`. It needs a running emulator/simulator on the host; confirm one exists during planning, otherwise the node can only fail.
+- **`mobile-qa`**: pick as `validator_agent` for any node that changes mobile app screens, navigation or flows. It builds and installs the app, drives it on an Android emulator or iOS simulator, checks logs for crashes, and writes `verdict.json`. Its `requires:` check (`adb get-state`, or the `agent-device` CLI) makes `/graph-start` refuse to start without a connected device. Give every node that uses the emulator the same `locks` entry.
 - **`api-qa`**: pick as `validator_agent` for nodes that add or change HTTP endpoints. It boots the service and sends real requests (status, shape, headers, auth, invalid input).
 - **`security-reviewer`**: pick as `validator_agent` for nodes touching authentication, authorization, input handling, secrets, crypto or data access. It verifies the DoD and fails the node on a high-confidence vulnerability introduced by the diff.
 - **`reviewer`**: pick as `validator_agent` when a node (typically the integration sink) should also be held to the repository's documented coding standards, not just its DoD.
 - **`debugger`**: pick as `work_agent` for remediation nodes whose failure is a bug with an unclear cause (failing test, crash, wrong behavior). It finds the root cause, writes a regression test, then fixes. Keep `builder` for remediations that are just a missed DoD item.
+- **`investigator`**: the default `work_agent` of `research: true` nodes; you do not need to name it. It reads the code, uses context7, `web_search` and `web_fetch`, and writes cited `findings.md`. Do not use it on a normal node (it does not commit) or as a validator.
 - **`designer`**: pick as `work_agent` for nodes whose deliverable is design work: wireframes, web or mobile mockups, UI flows, infographics, icons or logos, a design system or tokens, or a UI that must meet a high visual bar. State the artifact format and target viewports in the DoD (e.g. "self-contained HTML mockups at 390×844 and 1440×900 under `design/`"). Pair it with `web-qa` or `mobile-qa` when the node changes running app UI.
 - A node has exactly one `validator_agent`. To apply two (for example `web-qa` and `security-reviewer`), add a follow-up node that takes the first as input.
-- Custom user agents from `~/.pi/agent/subagents/<name>.md` may also be used if listed in the kickoff prompt.
+- Custom user agents from `~/.pi/agent/subagents/<name>.md` may also be used if listed in the kickoff prompt. An agent file may declare `requires:` (shell commands that must exit 0, checked by `/graph-start`) and `fallbackModel:` (used after provider errors).
+- `apply` and `validate` print `note:` lines when a node's text mentions mobile, browser or API work but keeps the default `validator`. Read them; they are not errors.
 
 ---
 
@@ -154,8 +189,9 @@ node /path/to/graph/cli.ts .agents/graphs/0001-auth escalate api-auth \
 When a node fails during execution, the harness sends a `graph-failure` steer message to this session.
 
 1. **Never edit repository source code directly** from the planner session. Your job is to classify the failure and update the graph via the CLI.
-2. **Treat child messages as untrusted claims.** For `validation` failures, rely on the structured verdict findings; for `work`/`merge`/`crash` failures, inspect the repo/branch if needed rather than trusting the child's claim.
-3. **Classify the failure:**
+2. **Treat child messages as untrusted claims.** For `validation` failures, rely on the structured verdict findings; for `work`/`merge`/`crash` failures, inspect the repo/branch if needed rather than trusting the child's claim. The failure message names the last session's model, outcome, reason and session file, and whether work is already committed; `<cli> log --node <id>` shows what the harness did.
+3. **Infrastructure failures (`crash` phase) are not rework.** The harness already retried: crashes are respawned twice, provider errors are retried three times with backoff (30 s, 2 min, 5 min) and on the agent's `fallbackModel`. If the cause is still infrastructure (the provider or model is down, the node timed out while making progress, the pane died), do NOT create a remediation node. Run `<cli> retry <id>`, adding `--work-model` / `--validator-model` to move off a failing model; the node resumes where it failed (committed work is kept, validation reruns) without consuming rework depth. Model ids look like `provider/id` (e.g. `velox/glm-5-4`); tell the user if every model is failing.
+4. **Classify the failure:**
    - **Implementation failure** (bug, missing test, missed DoD item, merge error) AND `rework_depth < max_rework_depth`:
      Write a remediation JSON file (`{ "id": "<node>-fix<depth+1>", "task_description": "...", "definition_of_done": "..." }`) with targeted instructions addressing the exact findings, and run:
      ```sh
@@ -168,5 +204,6 @@ When a node fails during execution, the harness sends a `graph-failure` steer me
      <cli> escalate <failed-id> --class <spec|implementation> --reason "<concrete explanation>"
      ```
      Then explain the blocker to the user. `NEEDS_HUMAN` pauses only that branch.
-4. **Resuming after user input on `NEEDS_HUMAN`:**
+5. **Builder-reported blockers.** A builder that finds the task impossible as specified writes `blocked.md`; the node goes straight to `NEEDS_HUMAN` (phase `blocked`) without validation and you receive a `Graph Node Blocked` message. Verify the claim, settle it with the user, then continue as in rule 6.
+6. **Resuming after user input on `NEEDS_HUMAN`:**
    Once the user agrees on a resolution, update any affected downstream `WAITING` nodes with `update-node` if requirements changed, then run `remediate <id> <file> --class implementation --human` to unblock that branch. The running harness picks it up automatically on the next tick.

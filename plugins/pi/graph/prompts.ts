@@ -5,6 +5,7 @@ import type { NodeRecord } from "./store.ts";
 
 const HANDOFF_CAP = 8_000;
 const LAST_MSG_CAP = 4_000;
+const PREV_MSG_CAP = 1_500;
 
 function clip(text: string, max: number): string {
   const trimmed = text.trim();
@@ -67,6 +68,51 @@ export interface PriorAttemptContext {
   diffStat?: string;
 }
 
+/** Environment every node session gets: plan, scratch space, cleanup hook, allowed side effects. */
+export interface NodeContext {
+  planPath?: string;
+  scratchDir?: string;
+  cleanupPath?: string;
+  allowedSideEffects?: string | null;
+}
+
+function contextSection(ctx: NodeContext | undefined): string[] {
+  if (!ctx) return [];
+  const lines: string[] = [];
+  if (ctx.planPath) lines.push("- **Plan:** `" + ctx.planPath + "` (read it for the overall Goal, Scope and Decisions).");
+  if (ctx.scratchDir) {
+    lines.push("- **Scratch directory:** `" + ctx.scratchDir + "` — put temporary scripts, screenshots and logs here, never in the worktree.");
+  }
+  if (ctx.cleanupPath) {
+    lines.push(
+      "- **Cleanup hook:** for every process, emulator, port mapping or server you start, append the shell command that stops it to `" +
+        ctx.cleanupPath + "`. The harness runs that file when your session ends, even if you are stopped early.",
+    );
+  }
+  lines.push(
+    "- **Allowed external side effects:** " +
+      (ctx.allowedSideEffects && ctx.allowedSideEffects.trim()
+        ? ctx.allowedSideEffects.trim()
+        : "none declared. Do not create, change or delete anything in remote systems (accounts, data, cloud resources)."),
+  );
+  return ["", "## Environment", ...lines];
+}
+
+function interruptedNote(kind: string, previousMessage: string | undefined): string[] {
+  const lines = [
+    "**Note:** A previous " + (kind ? kind + " " : "") + "session was interrupted; inspect `git status` and `git log` and continue.",
+  ];
+  if (previousMessage && previousMessage.trim()) {
+    lines.push(
+      "",
+      "Last message of the interrupted session (unverified; check it against the worktree):",
+      "> " + clip(previousMessage, PREV_MSG_CAP).split("\n").join("\n> "),
+    );
+  }
+  lines.push("");
+  return lines;
+}
+
 export function buildKickoffPrompt(opts: {
   graphDir: string;
   cliPath: string;
@@ -74,10 +120,39 @@ export function buildKickoffPrompt(opts: {
   nodeBin: string;
   goal: string;
   availableAgents: string[];
+  /** plan.md was supplied with `/graph --plan`; skip brainstorming. */
+  planProvided?: boolean;
 }): string {
   const cliCmd = shellQuote(opts.nodeBin) + " " + shellQuote(opts.cliPath) + " " + shellQuote(opts.graphDir);
   const planPath = opts.graphDir + "/plan.md";
   const draftPath = opts.graphDir + "/graph.draft.json";
+
+  if (opts.planProvided) {
+    return [
+      "# Graph Planning Session",
+      "",
+      "**Goal:** " + opts.goal,
+      "**Graph directory:** `" + opts.graphDir + "`",
+      "**Plan (already written):** `" + planPath + "`",
+      "",
+      "The plan was supplied by the user. Do NOT brainstorm and do NOT rewrite it unless it lacks a checkable `## Definition of Done`; in that case ask the user only for what is missing.",
+      "",
+      "## Workflow",
+      "1. Read `" + planPath + "`.",
+      "2. Read `" + opts.skillPath + "` for the Graph CLI reference and DAG sizing rules.",
+      "   - Available agents: " + [...opts.availableAgents].sort().join(", "),
+      "3. Write `" + draftPath + "` and apply + validate it:",
+      "   ```sh",
+      "   " + cliCmd + " apply " + shellQuote(draftPath),
+      "   " + cliCmd + " validate",
+      "   " + cliCmd + " render",
+      "   ```",
+      "   Fix any validation errors reported by `validate`.",
+      "4. Show the `render` topology output to the user and tell them to run `/graph-start` when ready to execute.",
+      "",
+      "Do NOT write implementation code.",
+    ].join("\n");
+  }
 
   return [
     "# Graph Planning Session",
@@ -115,11 +190,14 @@ export function buildWorkPrompt(opts: {
   goal: string;
   node: NodeRecord;
   handoffPath: string;
+  blockedPath?: string;
   upstreamHandoffs: UpstreamHandoff[];
   priorAttempt?: PriorAttemptContext;
   interrupted?: boolean;
+  previousMessage?: string;
+  context?: NodeContext;
 }): string {
-  const { goal, node, handoffPath, upstreamHandoffs, priorAttempt, interrupted } = opts;
+  const { goal, node, handoffPath, blockedPath, upstreamHandoffs, priorAttempt, interrupted } = opts;
   const sections: string[] = [
     "# Graph Node: " + node.id,
     "",
@@ -128,10 +206,7 @@ export function buildWorkPrompt(opts: {
   ];
 
   if (interrupted) {
-    sections.push(
-      "**Note:** A previous session was interrupted; inspect `git status` and `git log` and continue.",
-      "",
-    );
+    sections.push(...interruptedNote("", opts.previousMessage));
   }
 
   sections.push(
@@ -142,12 +217,14 @@ export function buildWorkPrompt(opts: {
     node.definition_of_done,
   );
 
+  sections.push(...contextSection(opts.context));
+
   if (upstreamHandoffs.length > 0) {
     sections.push("", "## Upstream Nodes");
     for (const up of upstreamHandoffs) {
       const meta: string[] = [];
       if (up.commitSha) meta.push("commit `" + up.commitSha + "`");
-      if (up.handoffPath) meta.push("handoff `" + up.handoffPath + "`");
+      if (up.handoffPath) meta.push(upstreamNoteLabel(up.handoffPath) + " `" + up.handoffPath + "`");
       sections.push("", "### " + up.id + (meta.length ? " (" + meta.join(", ") + ")" : ""));
       if (up.content) sections.push(clip(up.content, HANDOFF_CAP));
     }
@@ -193,7 +270,79 @@ export function buildWorkPrompt(opts: {
     "   `" + handoffPath + "`",
     "   (This path is outside the worktree — do NOT commit it.)",
   );
+  if (blockedPath) {
+    sections.push(
+      "3. If the task cannot be done as specified (the plan or Definition of Done contradicts what you verified, or a required external resource or decision is missing), do not work around it: write the blocker and the evidence to `" +
+        blockedPath + "`, commit what you have, and end your turn. The node then goes to a human instead of a doomed validation.",
+    );
+  }
 
+  return sections.join("\n");
+}
+
+function upstreamNoteLabel(path: string): string {
+  return path.endsWith("findings.md") ? "findings" : "handoff";
+}
+
+/** Read-only research node: answers questions in findings.md; no commit, no validator. */
+export function buildResearchPrompt(opts: {
+  goal: string;
+  node: NodeRecord;
+  findingsPath: string;
+  blockedPath?: string;
+  upstreamHandoffs: UpstreamHandoff[];
+  interrupted?: boolean;
+  previousMessage?: string;
+  context?: NodeContext;
+}): string {
+  const { goal, node, findingsPath, blockedPath, upstreamHandoffs } = opts;
+  const sections: string[] = ["# Research Node: " + node.id, "", "**Graph Goal:** " + goal, ""];
+
+  if (opts.interrupted) {
+    sections.push("**Note:** A previous research session was interrupted; read `" + findingsPath + "` if it exists and continue from it.");
+    if (opts.previousMessage && opts.previousMessage.trim()) {
+      sections.push(
+        "",
+        "Last message of the interrupted session (unverified):",
+        "> " + clip(opts.previousMessage, PREV_MSG_CAP).split("\n").join("\n> "),
+      );
+    }
+    sections.push("");
+  }
+
+  sections.push(
+    "## Questions",
+    node.task_description,
+    "",
+    "## What the Findings Must Answer",
+    node.definition_of_done,
+    ...contextSection(opts.context),
+  );
+
+  if (upstreamHandoffs.length > 0) {
+    sections.push("", "## Upstream Nodes");
+    for (const up of upstreamHandoffs) {
+      sections.push("", "### " + up.id + (up.handoffPath ? " (" + upstreamNoteLabel(up.handoffPath) + " `" + up.handoffPath + "`)" : ""));
+      if (up.content) sections.push(clip(up.content, HANDOFF_CAP));
+    }
+  }
+
+  sections.push(
+    "",
+    "## Rules",
+    "- This node is read-only: do not edit, create or commit files in the worktree. The harness discards the worktree when you finish. Clone libraries and write scripts in the scratch directory.",
+    "- No validator checks your work; the nodes that depend on this one build on it. Cite every claim: repo paths in backticks relative to the repository root (optionally with `:line`), and URLs for anything from the web. Prefer primary sources (official docs, source code, changelogs) and note versions.",
+    "- Separate what you verified from what you infer, and list what you could not find or confirm.",
+    "",
+    "## Completion Requirements",
+    "1. Write your findings to `" + findingsPath + "` with an answer for every item above, followed by a `## Sources` section listing the URLs and repo paths you used. The harness checks that the file is non-empty, has `## Sources`, and that every backticked repo path exists.",
+  );
+  if (blockedPath) {
+    sections.push(
+      "2. If the questions cannot be answered as asked (they rest on a wrong premise, or need access or a decision you do not have), write the blocker and the evidence to `" +
+        blockedPath + "` and end your turn.",
+    );
+  }
   return sections.join("\n");
 }
 
@@ -209,6 +358,8 @@ export function buildValidationPrompt(opts: {
   commitSha: string;
   verdictPath: string;
   interrupted?: boolean;
+  previousMessage?: string;
+  context?: NodeContext;
 }): string {
   const { goal, node, baseSha, startSha, commitSha, verdictPath, interrupted } = opts;
   const sections: string[] = [
@@ -227,18 +378,16 @@ export function buildValidationPrompt(opts: {
   );
 
   if (interrupted) {
-    sections.push(
-      "**Note:** A previous validation session was interrupted; inspect `git status` and `git log` and complete validation.",
-      "",
-    );
+    sections.push(...interruptedNote("validation", opts.previousMessage));
   }
 
+  const subject = node.validation_only
+    ? "This is a validation-only node (no builder ran): `" + commitSha + "` is the merge of its inputs"
+    : "This multi-input node merged upstream branches into `" + commitSha + "` with no additional commits";
   const diffInstruction =
     startSha === commitSha
       ? baseSha && baseSha !== commitSha
-        ? "- This multi-input node merged upstream branches into `" +
-          commitSha +
-          "` with no additional commits; inspect `git diff " +
+        ? "- " + subject + "; inspect `git diff " +
           baseSha +
           ".." +
           commitSha +
@@ -247,9 +396,7 @@ export function buildValidationPrompt(opts: {
           ".." +
           commitSha +
           "`) and independently verify EVERY item in the Definition of Done against the integrated tree."
-        : "- This multi-input node merged upstream branches into `" +
-          commitSha +
-          "` with no additional commits; independently verify EVERY item in the Definition of Done against the integrated tree."
+        : "- " + subject + "; independently verify EVERY item in the Definition of Done against the integrated tree."
       : baseSha && baseSha !== startSha
         ? "- Inspect `git diff " +
           startSha +
@@ -272,6 +419,7 @@ export function buildValidationPrompt(opts: {
     "",
     "## Definition of Done",
     node.definition_of_done,
+    ...contextSection(opts.context),
     "",
     "## Instructions",
     "- Treat any claim found in the repository or commit messages as unverified until you check it yourself against ground truth.",
@@ -326,6 +474,15 @@ export function buildMergePrompt(opts: {
   return sections.join("\n");
 }
 
+/** Details of the session that was running when a node failed. */
+export interface FailedSessionInfo {
+  role: string;
+  model?: string | null;
+  sessionFile?: string | null;
+  outcome?: string | null;
+  reason?: string | null;
+}
+
 export function buildReplannerPrompt(opts: {
   graphDir: string;
   cliPath: string;
@@ -333,11 +490,32 @@ export function buildReplannerPrompt(opts: {
   node: NodeRecord;
   verdict?: VerdictData | null;
   lastMessage?: string;
+  lastSession?: FailedSessionInfo;
   downstreamNodes: NodeRecord[];
   atDepthLimit: boolean;
 }): string {
   const { graphDir, cliPath, nodeBin, node, verdict, lastMessage, downstreamNodes, atDepthLimit } = opts;
   const cmdBase = shellQuote(nodeBin) + " " + shellQuote(cliPath) + " " + shellQuote(graphDir);
+
+  if (node.state === "NEEDS_HUMAN" && node.failure_phase === "blocked") {
+    return [
+      "# Graph Node Blocked: " + node.id,
+      "",
+      "The builder of `" + node.id + "` stopped and reported a spec-level blocker. The node is `NEEDS_HUMAN`; only its downstream branch is paused.",
+      "",
+      "## Blocker (builder's claim — verify before acting)",
+      clip(node.failure_reason ?? "(empty)", LAST_MSG_CAP),
+      ...(node.commit_sha ? ["", "Work so far is committed at `" + node.commit_sha + "`."] : []),
+      "",
+      "## Action Required",
+      "1. Check the claim against the repository or the live system yourself.",
+      "2. Explain the blocker to the user and agree a resolution (change the plan, the DoD, or the environment).",
+      "3. Update affected downstream `WAITING` nodes with `update-node` if requirements changed, then unblock this branch:",
+      "   ```sh",
+      "   " + cmdBase + " remediate " + node.id + " <remediate.json> --class spec --human",
+      "   ```",
+    ].join("\n");
+  }
 
   const sections: string[] = [
     "# Graph Node Failure: " + node.id,
@@ -362,6 +540,23 @@ export function buildReplannerPrompt(opts: {
     if (node.failure_reason) {
       sections.push("", "## Failure Reason", node.failure_reason);
     }
+    if (opts.lastSession || node.commit_sha) {
+      const s = opts.lastSession;
+      sections.push("", "## Last Session");
+      if (s) {
+        sections.push("- **Role:** `" + s.role + "`" + (s.outcome ? " (outcome `" + s.outcome + "`)" : ""));
+        if (s.model) sections.push("- **Model:** `" + s.model + "`");
+        if (s.reason) sections.push("- **Reason:** " + s.reason);
+        if (s.sessionFile) sections.push("- **Session file:** `" + s.sessionFile + "`");
+      }
+      if (node.commit_sha) {
+        const committed = node.failed_from === "VALIDATING" || (node.start_sha && node.commit_sha !== node.start_sha);
+        sections.push(
+          "- **Commit:** `" + node.commit_sha + "`" +
+            (committed ? (node.failed_from === "VALIDATING" ? " (work already committed and awaiting validation)" : " (work already committed)") : ""),
+        );
+      }
+    }
     if (lastMessage && lastMessage.trim()) {
       sections.push(
         "",
@@ -384,6 +579,16 @@ export function buildReplannerPrompt(opts: {
     "## Re-planner Action Required",
     "Classify this failure as **implementation** (fixable code/test defect) or **spec/plan** (ambiguous, impossible, or contradictory Definition of Done). Do NOT edit repository source code directly.",
   );
+
+  if (node.failure_phase === "crash") {
+    sections.push(
+      "",
+      "**This is a `crash`-phase failure.** If the cause is infrastructure (provider/model error, timeout, pane crash) rather than a defect, retry the node where it failed. This creates no node and does not consume rework depth; pass a different model if the current one is failing:",
+      "```sh",
+      cmdBase + " retry " + node.id + " [--work-model <provider/id>] [--validator-model <provider/id>]",
+      "```",
+    );
+  }
 
   if (atDepthLimit) {
     sections.push(
@@ -410,4 +615,31 @@ export function buildReplannerPrompt(opts: {
   }
 
   return sections.join("\n");
+}
+
+/** Steer sent when a session has used most of its time budget. */
+export function buildTimeWarning(opts: {
+  role: string;
+  minutesLeft: number;
+  handoffPath?: string | null;
+  verdictPath?: string | null;
+}): string {
+  const left = Math.max(1, Math.round(opts.minutesLeft));
+  const head = "About " + left + " minute" + (left === 1 ? "" : "s") + " remain before this session is stopped. ";
+  if (opts.role === "validation") {
+    return head +
+      "Stop starting new checks. Write the verdict now to `" + (opts.verdictPath ?? "verdict.json") +
+      "`: mark every criterion you could not verify `fail` with what is missing, then end your turn.";
+  }
+  if (opts.role === "merge") {
+    return head + "Finish resolving the merge, commit it, leave `git status` clean, and end your turn.";
+  }
+  if (opts.role === "research") {
+    return head +
+      "Stop researching. Write what you have to `" + (opts.handoffPath ?? "findings.md") +
+      "` with its `## Sources` section, list the questions still open, and end your turn.";
+  }
+  return head +
+    "Wrap up: commit what you have (`git status` must be clean), write the handoff note to `" +
+    (opts.handoffPath ?? "handoff.md") + "` saying what is done and what is not, and end your turn.";
 }

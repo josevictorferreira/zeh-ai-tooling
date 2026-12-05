@@ -112,7 +112,7 @@ When this extension is loaded from a repo checkout with `-e` (as opposed to `~/.
 Sibling extensions (such as [`graph`](../graph/)) can drive `subagents` programmatically via `api.ts` and `types.ts`:
 
 - `registerTypes(defs)` (`types.ts`): registers additional built-in types on `globalThis[Symbol.for("my-pi-agent-plugins.subagents.types")]` so they resolve across Pi's per-extension module graphs and remain overridable by `~/.pi/agent/subagents/<type>.md`.
-- `launchTask`, `closeTask`, `sendToTask`, `readTaskStatus` (`api.ts`): support `managed: true` (omits the task from `subagents`'s own poller and model-facing tools while still closing it on `session_shutdown`), `cwd` (run the pane in a worktree), `stateCwd` / `PI_SUBAGENT_STATE_CWD` (keep task files under the root repo's state directory), `window` (place panes in a dedicated tmux window), `extraEnv`, and `extensions`.
+- `launchTask`, `closeTask`, `sendToTask`, `readTaskStatus` (`api.ts`): support `managed: true` (omits the task from `subagents`'s own poller and model-facing tools while still closing it on `session_shutdown`), `cwd` (run the pane in a worktree), `stateCwd` / `PI_SUBAGENT_STATE_CWD` (keep task files under the root repo's state directory), `window` (place panes in a dedicated tmux window), `extraEnv`, and `extensions`. `sendToTask(..., { steer: true })` makes a busy child take the message as a steer (between tool calls) instead of a follow-up after its turn.
 
 ## Limits and failure policy
 

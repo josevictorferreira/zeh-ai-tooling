@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkDag, checkGitRepo, discoverAgentNames, preflight } from "./preflight.ts";
+import { checkDag, checkGitRepo, discoverAgentNames, lintDag, preflight } from "./preflight.ts";
 
 function withTempDir(fn: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), "pi-graph-preflight-"));
@@ -185,4 +185,51 @@ test("checkGitRepo passes on clean branch, ignores .agents/graphs, fails on dirt
     assert.equal(combined.ok, false);
     assert.ok(combined.errors.some((e) => /detached/i.test(e)));
   });
+});
+
+test("checkDag rejects DoDs that mention handoff.md, validation_only nodes without inputs, and malformed locks", () => {
+  const res = checkDag([
+    { id: "a", task_description: "t", definition_of_done: "Every item evidenced in handoff.md", validation_only: true },
+    { id: "b", input_node_ids: ["a"], task_description: "t", definition_of_done: "ok", locks: ["", "x"] as string[] },
+  ]);
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.some((e) => e.includes("mentions handoff.md")));
+  assert.ok(res.errors.some((e) => e.includes("validation_only but has no input_node_ids")));
+  assert.ok(res.errors.some((e) => e.includes("locks must be an array")));
+});
+
+test("checkDag limits research nodes to one input, requires a dependent, and excludes validation_only", () => {
+  const res = checkDag([
+    { id: "a", task_description: "t", definition_of_done: "ok" },
+    { id: "b", task_description: "t", definition_of_done: "ok" },
+    { id: "r1", input_node_ids: ["a", "b"], research: true, task_description: "q", definition_of_done: "a" },
+    { id: "r2", research: true, validation_only: true, task_description: "q", definition_of_done: "a" },
+    { id: "sink", input_node_ids: ["r1", "r2"], task_description: "t", definition_of_done: "ok" },
+    { id: "r3", input_node_ids: ["sink"], research: true, task_description: "Android emulator QA?", definition_of_done: "a" },
+  ]);
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.some((e) => e.includes("\"r1\" is a research node with more than one input")));
+  assert.ok(res.errors.some((e) => e.includes("\"r2\" cannot be both research and validation_only")));
+  assert.ok(res.errors.some((e) => e.includes("\"r3\" is a research node with no dependents")));
+  assert.ok(!res.errors.some((e) => e.includes("\"r1\" is a research node with no dependents")));
+
+  const ok = checkDag([
+    { id: "r", research: true, task_description: "q", definition_of_done: "a" },
+    { id: "b", input_node_ids: ["r"], task_description: "t", definition_of_done: "ok" },
+  ], { knownAgents: new Set(["investigator", "builder", "validator"]) });
+  assert.deepEqual(ok.errors, []);
+  assert.deepEqual(lintDag([{ id: "r", research: true, task_description: "Which Android emulator API?", definition_of_done: "a" }]), []);
+});
+
+test("lintDag suggests QA validators and flags live QA in builder DoDs", () => {
+  const notes = lintDag([
+    { id: "mobile", task_description: "Change the Android account screen", definition_of_done: "Typecheck passes" },
+    { id: "web", task_description: "New settings page", definition_of_done: "ok", validator_agent: "web-qa" },
+    { id: "api", task_description: "Add a REST endpoint", definition_of_done: "ok" },
+    { id: "live", task_description: "x", definition_of_done: "Register twice on the emulator", validator_agent: "mobile-qa" },
+  ]);
+  assert.ok(notes.some((n) => n.includes("\"mobile\"") && n.includes("mobile-qa")));
+  assert.ok(!notes.some((n) => n.includes("\"web\"")));
+  assert.ok(notes.some((n) => n.includes("\"api\"") && n.includes("api-qa")));
+  assert.ok(notes.some((n) => n.includes("\"live\"") && n.includes("headless")));
 });

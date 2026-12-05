@@ -73,7 +73,7 @@ export function registerChild(pi: ExtensionAPI, taskId: string, rootSessionId: s
       inboxOffset = offset;
       let busy = !ctx.isIdle();
       for (const entry of entries) {
-        await pi.sendUserMessage(entry.text, busy ? { deliverAs: "followUp" } : undefined);
+        await pi.sendUserMessage(entry.text, busy ? { deliverAs: entry.steer ? "steer" : "followUp" } : undefined);
         busy = true;
       }
     } catch {

@@ -5,8 +5,9 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   closeTask,
@@ -20,7 +21,8 @@ import {
 import type { Exec } from "../subagents/tmux";
 import { registerTypes, resolveSkills, resolveType, type SubagentType } from "../subagents/types";
 import { checkGitRepo, checkDag, discoverAgentNames } from "./preflight.ts";
-import { cleanGraphBranches, revParse } from "./git.ts";
+import { formatEvent, readEvents } from "./events.ts";
+import { cleanGraphBranches, mergeResultBranch, revParse } from "./git.ts";
 import { GraphHarness, type GraphRunner } from "./harness.ts";
 import { buildKickoffPrompt } from "./prompts.ts";
 import { renderAscii, renderMermaid, renderSummaryLine, renderWidgetLines } from "./render.ts";
@@ -35,7 +37,17 @@ const AGENTS_DIR = join(EXT_DIR, "agents");
 // Skills shipped with this extension. Not installed globally, so only agents that list them can load them.
 const AGENT_SKILLS_DIR = join(EXT_DIR, "agent-skills");
 
-const BLOCKED_BASH_RE = /(?:graph\/cli\.ts|graph\.db|graph\.json)/i;
+function escapeRe(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** graph/cli.ts, or graph.db / graph.json addressed through this graph's directory (not any path containing the words). */
+export function blockedBashPattern(graphDir: string): RegExp {
+  return new RegExp(
+    "graph/cli\\.ts|(?:" + escapeRe(resolve(graphDir)) + "|\\.agents/graphs/[^/\\s'\"]+)/graph\\.(?:db|json)\\b",
+    "i",
+  );
+}
 
 function isInside(targetPath: string, rootDir: string): boolean {
   const rel = relative(resolve(rootDir), resolve(targetPath));
@@ -48,8 +60,14 @@ function registerChildGuard(
   nodeDir: string | undefined,
   role: string | undefined,
   verdictPath: string | undefined,
+  scratchDir: string | undefined,
+  cleanupPath: string | undefined,
 ): void {
   const resolvedVerdict = verdictPath ? resolve(verdictPath) : undefined;
+  const resolvedCleanup = cleanupPath ? resolve(cleanupPath) : undefined;
+  // Validators may write scratch files (QA scripts, screenshots, logs) outside the repository.
+  const scratchRoots = [tmpdir(), "/tmp", ...(scratchDir ? [scratchDir] : [])];
+  const blockedBash = blockedBashPattern(graphDir);
   pi.on("tool_call", (event, ctx) => {
     if (role === "validation") {
       if (isToolCallEventType("edit", event)) {
@@ -60,17 +78,47 @@ function registerChildGuard(
       }
       if (isToolCallEventType("write", event)) {
         const target = resolve(ctx.cwd, event.input.path);
-        if (!resolvedVerdict || target !== resolvedVerdict) {
+        const allowed =
+          target === resolvedVerdict ||
+          target === resolvedCleanup ||
+          (!isInside(target, ctx.cwd) && !isInside(target, graphDir) && scratchRoots.some((r) => isInside(target, r)));
+        if (!allowed) {
           return {
             block: true,
             reason:
-              "Blocked: validator subagents may only write to their verdict file (" +
+              "Blocked: validator subagents may only write their verdict file (" +
               (resolvedVerdict ?? "none") +
-              ").",
+              "), the cleanup hook, or scratch files under " + (scratchDir ?? tmpdir()) + ".",
           };
         }
         return;
       }
+      // Unbiased validation: the builder's handoff is not evidence.
+      if (isToolCallEventType("read", event)) {
+        const target = resolve(ctx.cwd, event.input.path);
+        if (basename(target) === "handoff.md" && isInside(target, graphDir)) {
+          return { block: true, reason: "Blocked: validators verify the code, not the builder's handoff.md." };
+        }
+      }
+      if (isToolCallEventType("bash", event) && /handoff\.md/i.test(event.input.command)) {
+        return { block: true, reason: "Blocked: validators verify the code, not the builder's handoff.md." };
+      }
+    }
+    if (role === "research" && (isToolCallEventType("edit", event) || isToolCallEventType("write", event))) {
+      // findings.md, blocked.md and cleanup.sh all live in the node directory
+      const target = resolve(ctx.cwd, event.input.path);
+      const allowed =
+        (nodeDir !== undefined && isInside(target, nodeDir)) ||
+        (!isInside(target, ctx.cwd) && !isInside(target, graphDir) && scratchRoots.some((r) => isInside(target, r)));
+      if (!allowed) {
+        return {
+          block: true,
+          reason:
+            "Blocked: research subagents are read-only; they may only write in their node directory (" +
+            (nodeDir ?? "none") + ") or scratch files under " + (scratchDir ?? tmpdir()) + ".",
+        };
+      }
+      return;
     }
     if (isToolCallEventType("edit", event) || isToolCallEventType("write", event)) {
       const target = resolve(ctx.cwd, event.input.path);
@@ -87,7 +135,7 @@ function registerChildGuard(
       return;
     }
     if (isToolCallEventType("bash", event)) {
-      if (BLOCKED_BASH_RE.test(event.input.command)) {
+      if (blockedBash.test(event.input.command)) {
         return {
           block: true,
           reason: "Blocked: graph subagents may not access graph/cli.ts, graph.db, or graph.json.",
@@ -111,6 +159,7 @@ function loadGraphAgentDefs(): SubagentType[] {
       model?: string[] | string;
       models?: string[] | string;
       fallbackModel?: string;
+      requires?: string[] | string;
     }>(raw);
     const fm = parsed.frontmatter;
     const toList = (v: string[] | string | undefined): string[] | undefined => {
@@ -131,6 +180,27 @@ function loadGraphAgentDefs(): SubagentType[] {
   return defs;
 }
 
+function toStringList(v: unknown): string[] {
+  if (Array.isArray(v)) return v.map((x) => String(x).trim()).filter(Boolean);
+  if (typeof v === "string" && v.trim()) return [v.trim()];
+  return [];
+}
+
+/** Commands an agent declares in frontmatter `requires:`; a user override file wins over the bundled one. */
+function agentRequires(name: string): string[] {
+  for (const dir of [join(getAgentDir(), "subagents"), AGENTS_DIR]) {
+    const file = join(dir, name + ".md");
+    if (!existsSync(file)) continue;
+    try {
+      const fm = parseFrontmatter<{ requires?: string[] | string }>(readFileSync(file, "utf8")).frontmatter;
+      return toStringList(fm.requires);
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
 export function normalizeGoal(raw: string): string {
   let text = raw.trim();
   if (
@@ -143,14 +213,22 @@ export function normalizeGoal(raw: string): string {
   return text;
 }
 
+const SLUG_STOP_WORDS = new Set([
+  "a", "an", "the", "i", "we", "you", "me", "my", "our", "it", "this", "that", "these", "those",
+  "is", "are", "be", "to", "of", "in", "on", "for", "and", "or", "with", "into", "from", "by", "at", "as",
+  "want", "need", "please", "can", "could", "would", "should", "let", "lets", "let's", "ok", "okay", "so", "now", "then",
+  "already", "just", "all", "some", "no", "not", "do", "make", "get", "fix", "issues", "issue",
+]);
+
 export function slugGoal(goal: string): string {
-  const words = normalizeGoal(goal)
+  const all = normalizeGoal(goal)
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, " ")
     .trim()
     .split(/\s+/)
-    .filter(Boolean)
-    .slice(0, 5);
+    .filter(Boolean);
+  const content = all.filter((w) => !SLUG_STOP_WORDS.has(w) && !/^\d+$/.test(w));
+  const words = (content.length > 0 ? content : all).slice(0, 5);
   const slug = words.join("-").slice(0, 40).replace(/-+$/g, "");
   return slug || "graph";
 }
@@ -243,14 +321,21 @@ function makeSubagentRunner(exec: Exec, ctx: ExtensionContext): GraphRunner {
         result: st.result,
       };
     },
-    async send(taskId, message) {
-      await sendToTask({ exec, ctx }, taskId, message, { stateCwd });
+    async send(taskId, message, opts) {
+      await sendToTask({ exec, ctx }, taskId, message, { stateCwd, steer: opts?.steer });
     },
     async close(taskId) {
       await closeTask({ exec, ctx }, taskId, { stateCwd });
     },
     async readUsage(sessionFile) {
       return readSessionUsage(sessionFile);
+    },
+    async fallbackModel(agentType) {
+      try {
+        return (await resolveType(agentType)).fallbackModel;
+      } catch {
+        return undefined;
+      }
     },
   };
 }
@@ -264,6 +349,8 @@ export default function graphExtension(pi: ExtensionAPI) {
       process.env.PI_GRAPH_NODE_DIR,
       process.env.PI_GRAPH_ROLE,
       process.env.PI_GRAPH_VERDICT_PATH,
+      process.env.PI_GRAPH_SCRATCH,
+      process.env.PI_GRAPH_CLEANUP,
     );
     return;
   }
@@ -296,15 +383,28 @@ export default function graphExtension(pi: ExtensionAPI) {
 
   // ---- /graph <goal> ----
   pi.registerCommand("graph", {
-    description: "Initialize a new task graph under .agents/graphs/NNNN-<slug>/ and start planning.",
+    description:
+      "Initialize a new task graph under .agents/graphs/NNNN-<slug>/ and start planning (--plan <file> reuses an existing plan).",
     handler: async (args, ctx) => {
       if (process.env.PI_SUBAGENT_TASK) {
         ctx.ui.notify("Refused: /graph cannot run inside a subagent.", "error");
         return;
       }
-      const goal = normalizeGoal(args);
+      let rest = args.trim();
+      let planFile: string | undefined;
+      const planMatch = /^--plan(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))\s*/.exec(rest);
+      if (planMatch) {
+        planFile = (planMatch[1] ?? planMatch[2] ?? planMatch[3]).replace(/^@/, "");
+        rest = rest.slice(planMatch[0].length);
+      }
+      const goal = normalizeGoal(rest);
       if (!goal) {
-        ctx.ui.notify("Usage: /graph <goal>", "warning");
+        ctx.ui.notify("Usage: /graph [--plan <file>] <goal>", "warning");
+        return;
+      }
+      const planSource = planFile ? resolve(ctx.cwd, planFile) : undefined;
+      if (planSource && !existsSync(planSource)) {
+        ctx.ui.notify("Plan file not found: " + planSource, "error");
         return;
       }
       const repoDir = await resolveRepoRoot(ctx);
@@ -327,6 +427,7 @@ export default function graphExtension(pi: ExtensionAPI) {
       const snap = load(store);
       store.close();
       updateUi(ctx, snap);
+      if (planSource) copyFileSync(planSource, join(graphDir, "plan.md"));
 
       const availableAgents = [
         ...discoverAgentNames({
@@ -341,6 +442,7 @@ export default function graphExtension(pi: ExtensionAPI) {
         nodeBin: process.execPath,
         goal,
         availableAgents,
+        planProvided: Boolean(planSource),
       });
 
       ctx.ui.notify("Created graph " + id + " at " + graphDir, "info");
@@ -415,6 +517,15 @@ export default function graphExtension(pi: ExtensionAPI) {
             await resolveSkills(def.skills, ctx.cwd);
           } catch (err) {
             errors.push("Agent \"" + agentName + "\": " + (err as Error).message);
+          }
+          for (const cmd of agentRequires(agentName)) {
+            const res = await pi.exec("sh", ["-c", cmd], { cwd: repoDir, timeout: 15_000 });
+            if (res.code !== 0) {
+              const detail = (res.stderr || res.stdout).trim().split("\n")[0];
+              errors.push(
+                "Agent \"" + agentName + "\" requires `" + cmd + "` to succeed (exit " + res.code + (detail ? ": " + detail : "") + ").",
+              );
+            }
           }
         }
         for (const model of [node.work_model, node.validator_model]) {
@@ -509,10 +620,13 @@ export default function graphExtension(pi: ExtensionAPI) {
               resultBranch.branch +
               "` (" +
               resultBranch.resultSha.slice(0, 7) +
-              ")\nMerge when ready:\n  git merge --no-ff " +
+              ")\nMerge it into the current branch and delete the graph branches:\n  /graph-merge " +
+              id +
+              "\n(or by hand: git merge --no-ff " +
               resultBranch.branch +
-              "\nThen clean up graph branches:\n  /graph-clean " +
-              id;
+              ", then /graph-clean " +
+              id +
+              ")";
             void pi.sendMessage(
               {
                 customType: "graph-done",
@@ -548,7 +662,9 @@ export default function graphExtension(pi: ExtensionAPI) {
         ctx.ui.notify("Not inside a git repository.", "error");
         return;
       }
-      const trimmed = args.trim();
+      const tokens = args.trim().split(/\s+/).filter(Boolean);
+      const showLog = tokens.includes("--log");
+      const trimmed = tokens.filter((t) => t !== "--log").join(" ");
       let graphDir: string;
       let id: string;
       if (!trimmed && activeHarness) {
@@ -571,11 +687,20 @@ export default function graphExtension(pi: ExtensionAPI) {
 
       const sessionName = await tmuxName(exec, ctx);
       const attachLine = "tmux attach -t " + sessionName + " \\; select-window -t graph-" + id;
+      const live = snap.nodes
+        .filter((n) => n.active_session_id)
+        .map((n) => {
+          const s = n.sessions.find((x) => x.id === n.active_session_id);
+          return "  " + n.id + " (" + (s?.role ?? "?") + "): " + (s?.session_file ?? "session file not known yet");
+        });
       const content =
         renderAscii(snap) +
         "\n\nWindow: graph-" + id + "\nAttach: " + attachLine +
-        (snap.meta.result_sha
-          ? "\nMerge:  git merge --no-ff graph/" + id + "/result\nClean:  /graph-clean " + id
+        (live.length ? "\nLive sessions:\n" + live.join("\n") : "") +
+        (snap.meta.result_sha ? "\nMerge:  /graph-merge " + id : "") +
+        (showLog
+          ? "\n\nHarness log (last 40 events):\n" +
+            (readEvents(graphDir, 40).map(formatEvent).join("\n") || "(no events yet)")
           : "");
 
       pi.sendMessage(
@@ -620,6 +745,58 @@ export default function graphExtension(pi: ExtensionAPI) {
       }
       ctx.ui.notify(
         "Deleted " + res.deleted.length + " branch(es) for " + resolved.id + ": " + res.deleted.join(", "),
+        "info",
+      );
+    },
+  });
+
+  // ---- /graph-merge [id] ----
+  pi.registerCommand("graph-merge", {
+    description: "Merge graph/<id>/result into the current branch (--no-ff), then delete the graph's branches.",
+    handler: async (args, ctx) => {
+      if (process.env.PI_SUBAGENT_TASK) {
+        ctx.ui.notify("Refused: /graph-merge cannot run inside a subagent.", "error");
+        return;
+      }
+      const repoDir = await resolveRepoRoot(ctx);
+      if (!repoDir) {
+        ctx.ui.notify("Not inside a git repository.", "error");
+        return;
+      }
+      const resolved = resolveGraphDir(repoDir, args.trim() || undefined);
+      if ("error" in resolved) {
+        ctx.ui.notify(resolved.error, "error");
+        return;
+      }
+      const s = open(resolved.dir);
+      const snap = load(s);
+      s.close();
+      if (snap.meta.status !== "DONE") {
+        ctx.ui.notify("Graph " + resolved.id + " is " + snap.meta.status + "; only a DONE graph can be merged.", "error");
+        return;
+      }
+      const gitCheck = checkGitRepo(repoDir);
+      const dirty = gitCheck.errors.find((e) => e.includes("working tree is dirty"));
+      if (dirty) {
+        ctx.ui.notify("Refused: " + dirty, "error");
+        return;
+      }
+      if (snap.meta.base_branch && gitCheck.branch && gitCheck.branch !== snap.meta.base_branch && ctx.hasUI) {
+        const ok = await ctx.ui.confirm(
+          "Merge into " + gitCheck.branch + "?",
+          "Graph " + resolved.id + " was based on " + snap.meta.base_branch + ", but " + gitCheck.branch + " is checked out.",
+        );
+        if (!ok) return;
+      }
+      const merged = mergeResultBranch(repoDir, resolved.id);
+      if (!merged.ok) {
+        ctx.ui.notify(merged.message, "error");
+        return;
+      }
+      const cleaned = cleanGraphBranches(repoDir, resolved.id);
+      ctx.ui.notify(
+        merged.message +
+          (cleaned.skippedReason ? " " + cleaned.skippedReason : " Deleted " + cleaned.deleted.length + " graph branch(es)."),
         "info",
       );
     },

@@ -19,6 +19,9 @@ export interface PreflightNode {
   validator_agent?: string;
   remediated_by?: string | null;
   max_rework_depth?: number;
+  validation_only?: boolean;
+  research?: boolean;
+  locks?: string[];
 }
 
 export interface PreflightSettings {
@@ -113,8 +116,27 @@ export function checkDag(
     if (n.max_rework_depth !== undefined && (!Number.isInteger(n.max_rework_depth) || n.max_rework_depth < 0)) {
       errors.push("node \"" + n.id + "\" max_rework_depth must be an integer >= 0");
     }
+    if (n.definition_of_done && /handoff\.md/i.test(n.definition_of_done)) {
+      errors.push(
+        "node \"" + n.id + "\" definition_of_done mentions handoff.md; validators never see the handoff, so every DoD item must be checkable from the code and real commands",
+      );
+    }
+    if (n.locks !== undefined) {
+      if (!Array.isArray(n.locks) || n.locks.some((l) => typeof l !== "string" || !l.trim())) {
+        errors.push("node \"" + n.id + "\" locks must be an array of non-empty strings");
+      }
+    }
+    if (n.validation_only && (n.input_node_ids ?? []).length === 0) {
+      errors.push("node \"" + n.id + "\" is validation_only but has no input_node_ids (nothing to validate)");
+    }
+    if (n.research && n.validation_only) {
+      errors.push("node \"" + n.id + "\" cannot be both research and validation_only");
+    }
+    if (n.research && (n.input_node_ids ?? []).length > 1) {
+      errors.push("node \"" + n.id + "\" is a research node with more than one input; research reads one tree, so give it at most one input");
+    }
     if (opts?.knownAgents) {
-      const workAgent = n.work_agent ?? "builder";
+      const workAgent = n.work_agent ?? (n.research ? "investigator" : "builder");
       const valAgent = n.validator_agent ?? "validator";
       if (!opts.knownAgents.has(workAgent)) {
         errors.push("node \"" + n.id + "\" references unknown work_agent \"" + workAgent + "\"");
@@ -151,6 +173,13 @@ export function checkDag(
       }
       dependents.get(inputId)!.push(n.id);
       inDegree.set(n.id, (inDegree.get(n.id) ?? 0) + 1);
+    }
+  }
+
+  // A research node's only output is findings for its dependents
+  for (const n of byId.values()) {
+    if (n.research && !n.remediated_by && (dependents.get(n.id) ?? []).length === 0) {
+      errors.push("node \"" + n.id + "\" is a research node with no dependents; its findings would reach no node (the graph cannot end on research)");
     }
   }
 
@@ -269,4 +298,42 @@ export function preflight(
     branch: git.branch,
     headSha: git.headSha,
   };
+}
+
+const MOBILE_RE = /\b(mobile|android|ios|emulator|simulator|react native|expo|on-device|device)\b/i;
+const WEB_RE = /\b(browser|web ui|page|route|form|layout|css|component|frontend|playwright)\b/i;
+const API_RE = /\b(endpoint|http|rest|graphql|api route|status code)\b/i;
+const LIVE_CHECK_RE = /\b(on (the )?(emulator|simulator|device)|in (a|the) (real )?browser|live (realm|service|server|environment)|manual(ly)? (qa|test))\b/i;
+
+/**
+ * Non-blocking planner hints printed by `apply` and `validate`: a node whose
+ * text suggests mobile, browser or API work but keeps the default validator,
+ * and a builder DoD that asks for device/browser/live checks a QA validator
+ * should own.
+ */
+export function lintDag(nodes: PreflightNode[]): string[] {
+  const notes: string[] = [];
+  for (const n of nodes) {
+    // research nodes have no validator and build nothing
+    if (n.remediated_by || n.research) continue;
+    const text = n.task_description + "\n" + n.definition_of_done;
+    const validator = n.validator_agent ?? "validator";
+    const workAgent = n.work_agent ?? "builder";
+    if (validator === "validator") {
+      if (MOBILE_RE.test(text)) notes.push("node \"" + n.id + "\" mentions mobile work but uses the default validator; consider validator_agent \"mobile-qa\"");
+      else if (WEB_RE.test(text)) notes.push("node \"" + n.id + "\" mentions browser/UI work but uses the default validator; consider validator_agent \"web-qa\"");
+      else if (API_RE.test(text)) notes.push("node \"" + n.id + "\" mentions HTTP/API work but uses the default validator; consider validator_agent \"api-qa\"");
+    }
+    if (!n.validation_only && workAgent !== "designer" && LIVE_CHECK_RE.test(n.definition_of_done)) {
+      notes.push(
+        "node \"" + n.id + "\" asks its " + workAgent + " for device/browser/live checks; keep builder DoD items headless (typecheck, tests, lint, build) and leave live QA to a QA validator",
+      );
+    }
+    if (validator === "reviewer" && LIVE_CHECK_RE.test(n.definition_of_done)) {
+      notes.push(
+        "node \"" + n.id + "\" uses reviewer but its DoD needs live QA; add a separate validation_only node with a QA validator",
+      );
+    }
+  }
+  return notes;
 }

@@ -8,16 +8,19 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
 export type GraphStatus = "PLANNING" | "RUNNING" | "DONE";
 export type NodeState = "WAITING" | "WORKING" | "VALIDATING" | "DONE" | "FAILED" | "NEEDS_HUMAN";
-export type FailurePhase = "work" | "merge" | "validation" | "crash";
+export type FailurePhase = "work" | "merge" | "validation" | "crash" | "blocked";
 export type FailureClass = "implementation" | "spec";
 export type SessionRole = "merge" | "work" | "validation";
 
 export const ALLOWED_TRANSITIONS: Record<NodeState, readonly NodeState[]> = {
   WAITING: ["WORKING"],
-  WORKING: ["VALIDATING", "FAILED"],
+  // WORKING -> NEEDS_HUMAN: the builder reported a spec-level blocker (blocked.md).
+  // WORKING -> DONE: a research node whose findings passed the harness check (no validator).
+  WORKING: ["VALIDATING", "DONE", "FAILED", "NEEDS_HUMAN"],
   VALIDATING: ["DONE", "FAILED"],
   DONE: [],
-  FAILED: ["NEEDS_HUMAN"],
+  // FAILED -> WAITING / VALIDATING: `retry` after an infrastructure failure (crash phase).
+  FAILED: ["NEEDS_HUMAN", "WAITING", "VALIDATING"],
   NEEDS_HUMAN: [],
 };
 
@@ -32,6 +35,10 @@ export interface MetaRecord {
   max_rework_depth: number;
   node_timeout_min: number;
   worktree_setup: string | null;
+  /** Planner-written one-line summary; used in node prompts and status instead of the raw goal. */
+  summary: string | null;
+  /** External side effects nodes may cause (e.g. "may create test users in realm X"). */
+  allowed_side_effects: string | null;
   harness_pid: number | null;
   created_at: string;
   approved_at: string | null;
@@ -47,6 +54,12 @@ export interface NodeRecord {
   validator_agent: string;
   work_model: string | null;
   validator_model: string | null;
+  /** No work session: merge inputs, then validate the merged tree. */
+  validation_only: boolean;
+  /** Read-only research: writes findings.md, changes no code, and completes without a validator. */
+  research: boolean;
+  /** Exclusive resources; two nodes sharing a lock never run at the same time. */
+  locks: string[];
   state: NodeState;
   remediates: string | null;
   remediated_by: string | null;
@@ -63,7 +76,18 @@ export interface NodeRecord {
   failure_phase: FailurePhase | null;
   failure_class: FailureClass | null;
   failure_reason: string | null;
+  /** State the node failed from (WORKING or VALIDATING); `retry` returns it there. */
+  failed_from: NodeState | null;
+  failure_notified_at: string | null;
+  /** When the node first started WORKING; never reset by respawns. */
   started_at: string | null;
+  /** Start of the current session's timeout budget; reset on every launch. */
+  deadline_from: string | null;
+  /** Earliest time the next session may launch (backoff after provider errors). */
+  retry_after: string | null;
+  provider_errors: number;
+  /** Set while worktree_setup runs in the background. */
+  setup_started_at: string | null;
   completed_at: string | null;
   input_tokens: number;
   cache_read_tokens: number;
@@ -80,6 +104,8 @@ export interface SessionRecord {
   started_at: string;
   ended_at: string | null;
   outcome: string | null;
+  /** Why the session ended (timeout, provider error text, pane exit, ...). */
+  reason: string | null;
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
@@ -100,6 +126,8 @@ export interface GraphSettingsDraft {
   max_rework_depth?: number;
   node_timeout_min?: number;
   worktree_setup?: string | null;
+  summary?: string | null;
+  allowed_side_effects?: string | null;
 }
 
 export interface NodeDraft {
@@ -112,6 +140,9 @@ export interface NodeDraft {
   work_model?: string | null;
   validator_model?: string | null;
   max_rework_depth?: number;
+  validation_only?: boolean;
+  research?: boolean;
+  locks?: string[];
 }
 
 export interface GraphDraft {
@@ -147,6 +178,16 @@ export interface CloseSessionPatch {
   cost?: number;
   session_file?: string | null;
   model?: string | null;
+  reason?: string | null;
+}
+
+export interface SessionPatch {
+  session_file?: string | null;
+  model?: string | null;
+  input_tokens?: number;
+  cache_read_tokens?: number;
+  output_tokens?: number;
+  cost?: number;
 }
 
 export type MetaPatch = Partial<Omit<MetaRecord, "id" | "goal" | "created_at">>;
@@ -172,6 +213,8 @@ CREATE TABLE IF NOT EXISTS meta (
   max_rework_depth INTEGER NOT NULL DEFAULT 2,
   node_timeout_min INTEGER NOT NULL DEFAULT 90,
   worktree_setup TEXT,
+  summary TEXT,
+  allowed_side_effects TEXT,
   harness_pid INTEGER,
   created_at TEXT NOT NULL,
   approved_at TEXT,
@@ -186,6 +229,9 @@ CREATE TABLE IF NOT EXISTS nodes (
   validator_agent TEXT NOT NULL DEFAULT 'validator',
   work_model TEXT,
   validator_model TEXT,
+  validation_only INTEGER NOT NULL DEFAULT 0,
+  research INTEGER NOT NULL DEFAULT 0,
+  locks TEXT NOT NULL DEFAULT '[]',
   state TEXT NOT NULL DEFAULT 'WAITING'
     CHECK (state IN ('WAITING','WORKING','VALIDATING','DONE','FAILED','NEEDS_HUMAN')),
   remediates TEXT REFERENCES nodes(id),
@@ -203,7 +249,13 @@ CREATE TABLE IF NOT EXISTS nodes (
   failure_phase TEXT,
   failure_class TEXT,
   failure_reason TEXT,
+  failed_from TEXT,
+  failure_notified_at TEXT,
   started_at TEXT,
+  deadline_from TEXT,
+  retry_after TEXT,
+  provider_errors INTEGER NOT NULL DEFAULT 0,
+  setup_started_at TEXT,
   completed_at TEXT,
   input_tokens INTEGER NOT NULL DEFAULT 0,
   cache_read_tokens INTEGER NOT NULL DEFAULT 0,
@@ -219,6 +271,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   started_at TEXT NOT NULL,
   ended_at TEXT,
   outcome TEXT,
+  reason TEXT,
   input_tokens INTEGER NOT NULL DEFAULT 0,
   cache_read_tokens INTEGER NOT NULL DEFAULT 0,
   output_tokens INTEGER NOT NULL DEFAULT 0,
@@ -234,6 +287,9 @@ const NODE_PATCH_COLUMNS = new Set([
   "validator_agent",
   "work_model",
   "validator_model",
+  "validation_only",
+  "research",
+  "locks",
   "remediates",
   "remediated_by",
   "rework_depth",
@@ -249,7 +305,13 @@ const NODE_PATCH_COLUMNS = new Set([
   "failure_phase",
   "failure_class",
   "failure_reason",
+  "failed_from",
+  "failure_notified_at",
   "started_at",
+  "deadline_from",
+  "retry_after",
+  "provider_errors",
+  "setup_started_at",
   "completed_at",
   "input_tokens",
   "cache_read_tokens",
@@ -266,6 +328,8 @@ const META_PATCH_COLUMNS = new Set([
   "max_rework_depth",
   "node_timeout_min",
   "worktree_setup",
+  "summary",
+  "allowed_side_effects",
   "harness_pid",
   "approved_at",
   "completed_at",
@@ -298,6 +362,9 @@ function hydrateNode(row: Record<string, unknown>): NodeRecord {
     validator_agent: String(row.validator_agent),
     work_model: row.work_model == null ? null : String(row.work_model),
     validator_model: row.validator_model == null ? null : String(row.validator_model),
+    validation_only: Number(row.validation_only ?? 0) === 1,
+    research: Number(row.research ?? 0) === 1,
+    locks: JSON.parse(typeof row.locks === "string" ? row.locks : "[]") as string[],
     state: String(row.state) as NodeState,
     remediates: row.remediates == null ? null : String(row.remediates),
     remediated_by: row.remediated_by == null ? null : String(row.remediated_by),
@@ -314,7 +381,13 @@ function hydrateNode(row: Record<string, unknown>): NodeRecord {
     failure_phase: row.failure_phase == null ? null : (String(row.failure_phase) as FailurePhase),
     failure_class: row.failure_class == null ? null : (String(row.failure_class) as FailureClass),
     failure_reason: row.failure_reason == null ? null : String(row.failure_reason),
+    failed_from: row.failed_from == null ? null : (String(row.failed_from) as NodeState),
+    failure_notified_at: row.failure_notified_at == null ? null : String(row.failure_notified_at),
     started_at: row.started_at == null ? null : String(row.started_at),
+    deadline_from: row.deadline_from == null ? null : String(row.deadline_from),
+    retry_after: row.retry_after == null ? null : String(row.retry_after),
+    provider_errors: Number(row.provider_errors ?? 0),
+    setup_started_at: row.setup_started_at == null ? null : String(row.setup_started_at),
     completed_at: row.completed_at == null ? null : String(row.completed_at),
     input_tokens: Number(row.input_tokens),
     cache_read_tokens: Number(row.cache_read_tokens ?? 0),
@@ -333,6 +406,7 @@ function hydrateSession(row: Record<string, unknown>): SessionRecord {
     started_at: String(row.started_at),
     ended_at: row.ended_at == null ? null : String(row.ended_at),
     outcome: row.outcome == null ? null : String(row.outcome),
+    reason: row.reason == null ? null : String(row.reason),
     input_tokens: Number(row.input_tokens),
     cache_read_tokens: Number(row.cache_read_tokens ?? 0),
     output_tokens: Number(row.output_tokens),
@@ -352,6 +426,8 @@ function hydrateMeta(row: Record<string, unknown>): MetaRecord {
     max_rework_depth: Number(row.max_rework_depth),
     node_timeout_min: Number(row.node_timeout_min),
     worktree_setup: row.worktree_setup == null ? null : String(row.worktree_setup),
+    summary: row.summary == null ? null : String(row.summary),
+    allowed_side_effects: row.allowed_side_effects == null ? null : String(row.allowed_side_effects),
     harness_pid: row.harness_pid == null ? null : Number(row.harness_pid),
     created_at: String(row.created_at),
     approved_at: row.approved_at == null ? null : String(row.approved_at),
@@ -366,8 +442,10 @@ function encodeNodePatch(patch: NodePatch): { sets: string[]; values: SQLInputVa
     if (val === undefined) continue;
     if (!NODE_PATCH_COLUMNS.has(key)) throw new Error("unknown node column: " + key);
     sets.push(key + " = ?");
-    if (key === "input_node_ids") {
+    if (key === "input_node_ids" || key === "locks") {
       values.push(JSON.stringify(val));
+    } else if (key === "validation_only" || key === "research") {
+      values.push(val ? 1 : 0);
     } else {
       values.push(val as SQLInputValue);
     }
@@ -375,12 +453,37 @@ function encodeNodePatch(patch: NodePatch): { sets: string[]; values: SQLInputVa
   return { sets, values };
 }
 
+// Columns added after the first schema; older graph.db files gain them on open.
+const MIGRATIONS: ReadonlyArray<readonly [table: string, column: string, ddl: string]> = [
+  ["nodes", "cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"],
+  ["sessions", "cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"],
+  ["meta", "summary", "TEXT"],
+  ["meta", "allowed_side_effects", "TEXT"],
+  ["nodes", "validation_only", "INTEGER NOT NULL DEFAULT 0"],
+  ["nodes", "research", "INTEGER NOT NULL DEFAULT 0"],
+  ["nodes", "locks", "TEXT NOT NULL DEFAULT '[]'"],
+  ["nodes", "failed_from", "TEXT"],
+  ["nodes", "failure_notified_at", "TEXT"],
+  ["nodes", "deadline_from", "TEXT"],
+  ["nodes", "retry_after", "TEXT"],
+  ["nodes", "provider_errors", "INTEGER NOT NULL DEFAULT 0"],
+  ["nodes", "setup_started_at", "TEXT"],
+  ["sessions", "reason", "TEXT"],
+];
+
 function ensureSchemaMigrations(db: DatabaseSync): void {
-  for (const table of ["nodes", "sessions"] as const) {
-    const cols = db.prepare("PRAGMA table_info(" + table + ")").all() as Array<{ name: string }>;
-    if (cols.length === 0) continue; // table not created yet (before init)
-    if (!cols.some((c) => c.name === "cache_read_tokens")) {
-      db.exec("ALTER TABLE " + table + " ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0");
+  const columns = new Map<string, Set<string>>();
+  for (const [table, column, ddl] of MIGRATIONS) {
+    let cols = columns.get(table);
+    if (!cols) {
+      const rows = db.prepare("PRAGMA table_info(" + table + ")").all() as Array<{ name: string }>;
+      cols = new Set(rows.map((r) => r.name));
+      columns.set(table, cols);
+    }
+    if (cols.size === 0) continue; // table not created yet (before init)
+    if (!cols.has(column)) {
+      db.exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + ddl);
+      cols.add(column);
     }
   }
 }
@@ -513,17 +616,26 @@ export function applyGraph(store: Store, spec: GraphDraft): void {
       spec.settings && "worktree_setup" in spec.settings
         ? (spec.settings.worktree_setup ?? null)
         : meta.worktree_setup;
+    const summary =
+      spec.settings && "summary" in spec.settings ? (spec.settings.summary ?? null) : meta.summary;
+    const allowedSideEffects =
+      spec.settings && "allowed_side_effects" in spec.settings
+        ? (spec.settings.allowed_side_effects ?? null)
+        : meta.allowed_side_effects;
 
     const normalized = spec.nodes.map((n) => ({
       id: n.id,
       input_node_ids: [...(n.input_node_ids ?? [])],
       task_description: n.task_description,
       definition_of_done: n.definition_of_done,
-      work_agent: n.work_agent ?? "builder",
+      work_agent: n.work_agent ?? (n.research ? "investigator" : "builder"),
       validator_agent: n.validator_agent ?? "validator",
       work_model: n.work_model ?? null,
       validator_model: n.validator_model ?? null,
       max_rework_depth: n.max_rework_depth ?? maxReworkDepth,
+      validation_only: n.validation_only === true,
+      research: n.research === true,
+      locks: [...(n.locks ?? [])],
     }));
 
     const existingRows = store.db.prepare("SELECT * FROM nodes ORDER BY rowid ASC").all() as Record<string, unknown>[];
@@ -532,7 +644,9 @@ export function applyGraph(store: Store, spec: GraphDraft): void {
       maxParallel === meta.max_parallel &&
       maxReworkDepth === meta.max_rework_depth &&
       nodeTimeoutMin === meta.node_timeout_min &&
-      worktreeSetup === meta.worktree_setup;
+      worktreeSetup === meta.worktree_setup &&
+      summary === meta.summary &&
+      allowedSideEffects === meta.allowed_side_effects;
     const nodesSame =
       existing.length === normalized.length &&
       existing.every((e, i) => {
@@ -547,24 +661,29 @@ export function applyGraph(store: Store, spec: GraphDraft): void {
           e.validator_agent === n.validator_agent &&
           e.work_model === n.work_model &&
           e.validator_model === n.validator_model &&
-          e.max_rework_depth === n.max_rework_depth
+          e.max_rework_depth === n.max_rework_depth &&
+          e.validation_only === n.validation_only &&
+          e.research === n.research &&
+          JSON.stringify(e.locks) === JSON.stringify(n.locks)
         );
       });
     if (settingsSame && nodesSame) return false;
 
     store.db
       .prepare(
-        `UPDATE meta SET max_parallel = ?, max_rework_depth = ?, node_timeout_min = ?, worktree_setup = ?`,
+        `UPDATE meta SET max_parallel = ?, max_rework_depth = ?, node_timeout_min = ?, worktree_setup = ?,
+           summary = ?, allowed_side_effects = ?`,
       )
-      .run(maxParallel, maxReworkDepth, nodeTimeoutMin, worktreeSetup);
+      .run(maxParallel, maxReworkDepth, nodeTimeoutMin, worktreeSetup, summary, allowedSideEffects);
 
     store.db.prepare("DELETE FROM sessions").run();
     store.db.prepare("DELETE FROM nodes").run();
     const insert = store.db.prepare(
       `INSERT INTO nodes (
         id, input_node_ids, task_description, definition_of_done,
-        work_agent, validator_agent, work_model, validator_model, max_rework_depth
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        work_agent, validator_agent, work_model, validator_model, max_rework_depth,
+        validation_only, research, locks
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     for (const n of normalized) {
       insert.run(
@@ -577,6 +696,9 @@ export function applyGraph(store: Store, spec: GraphDraft): void {
         n.work_model,
         n.validator_model,
         n.max_rework_depth,
+        n.validation_only ? 1 : 0,
+        n.research ? 1 : 0,
+        JSON.stringify(n.locks),
       );
     }
     return true;
@@ -701,8 +823,8 @@ export function remediate(
         `INSERT INTO nodes (
           id, input_node_ids, task_description, definition_of_done,
           work_agent, validator_agent, work_model, validator_model,
-          state, remediates, rework_depth, max_rework_depth
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'WAITING', ?, ?, ?)`,
+          state, remediates, rework_depth, max_rework_depth, locks, research
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'WAITING', ?, ?, ?, ?, ?)`,
       )
       .run(
         spec.id,
@@ -716,6 +838,8 @@ export function remediate(
         failedId,
         newDepth,
         failed.max_rework_depth,
+        JSON.stringify(failed.locks),
+        failed.research ? 1 : 0,
       );
 
     store.db
@@ -804,8 +928,38 @@ export function closeSession(store: Store, id: string, patch: CloseSessionPatch)
       sets.push("model = ?");
       values.push(patch.model);
     }
+    if (patch.reason !== undefined) {
+      sets.push("reason = ?");
+      values.push(patch.reason);
+    }
     store.db.prepare("UPDATE sessions SET " + sets.join(", ") + " WHERE id = ?").run(...values, id);
+    rollupNodeUsage(store, existing.node_id);
+  });
+  exportSnapshot(store);
+}
 
+/** Update a running session's file, model or usage without closing it. */
+export function patchSession(store: Store, id: string, patch: SessionPatch): void {
+  const sets: string[] = [];
+  const values: SQLInputValue[] = [];
+  for (const [key, val] of Object.entries(patch)) {
+    if (val === undefined) continue;
+    sets.push(key + " = ?");
+    values.push(val as SQLInputValue);
+  }
+  if (sets.length === 0) return;
+  inTransaction(store.db, () => {
+    const existing = store.db.prepare("SELECT node_id FROM sessions WHERE id = ?").get(id) as
+      | { node_id: string }
+      | undefined;
+    if (!existing) throw new Error("session \"" + id + "\" not found");
+    store.db.prepare("UPDATE sessions SET " + sets.join(", ") + " WHERE id = ?").run(...values, id);
+    rollupNodeUsage(store, existing.node_id);
+  });
+  exportSnapshot(store);
+}
+
+function rollupNodeUsage(store: Store, nodeId: string): void {
     const totals = store.db
       .prepare(
         `SELECT
@@ -815,7 +969,7 @@ export function closeSession(store: Store, id: string, patch: CloseSessionPatch)
           COALESCE(SUM(cost), 0) AS cost
          FROM sessions WHERE node_id = ?`,
       )
-      .get(existing.node_id) as {
+      .get(nodeId) as {
       input_tokens: number;
       cache_read_tokens: number;
       output_tokens: number;
@@ -826,7 +980,49 @@ export function closeSession(store: Store, id: string, patch: CloseSessionPatch)
       .prepare(
         "UPDATE nodes SET input_tokens = ?, cache_read_tokens = ?, output_tokens = ?, estimated_cost = ? WHERE id = ?",
       )
-      .run(totals.input_tokens, totals.cache_read_tokens, totals.output_tokens, totals.cost, existing.node_id);
+      .run(totals.input_tokens, totals.cache_read_tokens, totals.output_tokens, totals.cost, nodeId);
+}
+
+/**
+ * Put a node that failed for an infrastructure reason (failure_phase = crash)
+ * back where it failed: WAITING (its branch keeps any committed work, which the
+ * next work session builds on) or VALIDATING. Does not create a node and does
+ * not consume rework depth.
+ */
+export function retryNode(
+  store: Store,
+  id: string,
+  opts?: { work_model?: string | null; validator_model?: string | null },
+): NodeRecord {
+  const node = loadNode(store, id);
+  if (!node) throw new Error("node \"" + id + "\" not found");
+  if (node.state !== "FAILED") {
+    throw new Error("retry requires node \"" + id + "\" to be FAILED (current: " + node.state + ")");
+  }
+  if (node.remediated_by) {
+    throw new Error("node \"" + id + "\" is already remediated by \"" + node.remediated_by + "\"");
+  }
+  if (node.failure_phase !== "crash") {
+    throw new Error(
+      "retry is only for infrastructure failures (failure_phase = crash); node \"" + id + "\" failed in phase " +
+        node.failure_phase + ". Use remediate or escalate.",
+    );
+  }
+  const toValidating = node.failed_from === "VALIDATING" && node.commit_sha !== null;
+  transition(store, id, "FAILED", toValidating ? "VALIDATING" : "WAITING", {
+    work_model: opts?.work_model,
+    validator_model: opts?.validator_model,
+    respawns: 0,
+    provider_errors: 0,
+    retry_after: null,
+    failure_phase: null,
+    failure_reason: null,
+    failed_from: null,
+    failure_notified_at: null,
+    completed_at: null,
+    active_session_id: null,
+    worktree_path: null,
+    setup_started_at: null,
   });
-  exportSnapshot(store);
+  return loadNode(store, id)!;
 }

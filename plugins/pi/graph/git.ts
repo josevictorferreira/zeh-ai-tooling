@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -182,12 +182,13 @@ function excludeWorktreeSetupPaths(repoDir: string, wtPath: string): void {
   runGit(wtPath, ["config", "--worktree", "core.excludesFile", exclPath]);
 }
 
-export function createWorktree(
+/** `git worktree add` only (fast); pair with `runWorktreeSetupAsync`. */
+export function addWorktree(
   repoDir: string,
   graphId: string,
   nodeId: string,
   baseSha: string,
-  opts?: { setupCmd?: string | null; agentDir?: string },
+  opts?: { agentDir?: string },
 ): WorktreeInfo {
   const wtPath = worktreePath(repoDir, graphId, nodeId, opts?.agentDir);
   const branch = branchName(graphId, nodeId);
@@ -203,27 +204,79 @@ export function createWorktree(
   if (!add.ok) {
     throw new Error("git worktree add failed for " + nodeId + ": " + (add.stderr || add.stdout));
   }
+  return { path: wtPath, branch, startSha: revParse(wtPath, "HEAD") };
+}
+
+function setupError(nodeId: string, code: number | null, stdout: string, stderr: string): Error {
+  const detail = (stderr + "\n" + stdout).trim();
+  return new Error(
+    "worktree_setup failed (exit " + code + ") for " + nodeId + (detail ? ": " + detail.slice(0, 600) : ""),
+  );
+}
+
+/**
+ * Runs `worktree_setup` in the background (the harness keeps polling other
+ * nodes meanwhile). On failure the worktree is removed and the promise rejects.
+ */
+export function runWorktreeSetupAsync(
+  repoDir: string,
+  wtPath: string,
+  nodeId: string,
+  setupCmd: string,
+): Promise<void> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn("sh", ["-c", setupCmd], { cwd: wtPath, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d: Buffer) => {
+      if (stdout.length < 20_000) stdout += d.toString("utf8");
+    });
+    child.stderr.on("data", (d: Buffer) => {
+      if (stderr.length < 20_000) stderr += d.toString("utf8");
+    });
+    const timer = setTimeout(() => child.kill("SIGKILL"), SETUP_TIMEOUT_MS);
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      removeWorktree(repoDir, wtPath);
+      reject(err);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        removeWorktree(repoDir, wtPath);
+        reject(setupError(nodeId, code, stdout, stderr));
+        return;
+      }
+      excludeWorktreeSetupPaths(repoDir, wtPath);
+      resolvePromise();
+    });
+  });
+}
+
+export function createWorktree(
+  repoDir: string,
+  graphId: string,
+  nodeId: string,
+  baseSha: string,
+  opts?: { setupCmd?: string | null; agentDir?: string },
+): WorktreeInfo {
+  const wt = addWorktree(repoDir, graphId, nodeId, baseSha, opts);
 
   if (opts?.setupCmd && opts.setupCmd.trim()) {
     const setup = spawnSync("sh", ["-c", opts.setupCmd], {
-      cwd: wtPath,
+      cwd: wt.path,
       encoding: "utf8",
       timeout: SETUP_TIMEOUT_MS,
       stdio: ["ignore", "pipe", "pipe"],
     });
     if (setup.status !== 0) {
-      removeWorktree(repoDir, wtPath);
-      const detail = ((setup.stderr ?? "") + "\n" + (setup.stdout ?? "")).trim();
-      throw new Error(
-        "worktree_setup failed (exit " + setup.status + ") for " + nodeId +
-          (detail ? ": " + detail.slice(0, 600) : ""),
-      );
+      removeWorktree(repoDir, wt.path);
+      throw setupError(nodeId, setup.status, setup.stdout ?? "", setup.stderr ?? "");
     }
-    excludeWorktreeSetupPaths(repoDir, wtPath);
+    excludeWorktreeSetupPaths(repoDir, wt.path);
   }
 
-  const startSha = revParse(wtPath, "HEAD");
-  return { path: wtPath, branch, startSha };
+  return wt;
 }
 
 /**
@@ -416,4 +469,28 @@ export function cleanGraphBranches(
     if (del.ok) deleted.push(b);
   }
   return { deleted };
+}
+
+/**
+ * Merges `graph/<id>/result` into the checked-out branch of `repoDir` with
+ * `--no-ff`. On conflict the merge is aborted so the checkout is left as it was.
+ */
+export function mergeResultBranch(repoDir: string, graphId: string): { ok: boolean; message: string } {
+  const branch = resultBranchName(graphId);
+  if (!runGit(repoDir, ["rev-parse", "--verify", "-q", "refs/heads/" + branch]).ok) {
+    return { ok: false, message: "No " + branch + " branch; the graph has not finished." };
+  }
+  const res = runGit(repoDir, ["merge", "--no-ff", "--no-edit", branch]);
+  if (!res.ok) {
+    const conflicts = unmergedFiles(repoDir);
+    if (isMergeInProgress(repoDir)) runGit(repoDir, ["merge", "--abort"]);
+    return {
+      ok: false,
+      message:
+        "git merge " + branch + " failed" +
+        (conflicts.length ? " with conflicts in " + conflicts.join(", ") + " (merge aborted)" : "") +
+        ": " + (res.stderr || res.stdout),
+    };
+  }
+  return { ok: true, message: "Merged " + branch + " (" + revParse(repoDir, "HEAD").slice(0, 7) + ")." };
 }

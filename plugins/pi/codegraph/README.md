@@ -20,7 +20,8 @@ the rest). So there is no JSON-RPC bridge here — just `execFile`.
    `codegraph init` in the project root.
 
 **The tools register only when both are true** — a resolvable binary, and a
-`.codegraph/` directory at the cwd or any ancestor. Otherwise pi starts with no
+`.codegraph/` directory at the cwd or any ancestor below `$HOME` (`~/.codegraph/`
+is the CLI's own state directory, not an index). Otherwise pi starts with no
 `codegraph_*` tools at all, rather than tools that can only answer "not
 indexed". Resolution happens on `session_start`, so `/resume`-ing into an
 indexed project picks them up without a restart.
@@ -93,6 +94,7 @@ piped out of another command (`kubectl get pods | grep api`) are not matched.
 | `CODEGRAPH_TOOLS` | `explore,node` | Comma-separated tools to register (`explore`, `node`, `query`, `callers`, `callees`, `impact`, `files`, `status`) |
 | `CODEGRAPH_TIMEOUT_MS` | `120000` | Per-call child-process timeout |
 | `CODEGRAPH_AUTO_INIT` | unset | `0` disables indexing unindexed git repos at session start |
+| `CODEGRAPH_DISABLE` | unset | `1` loads nothing (no tools, no grep nudge, no indexing); set by the graph harness for its children |
 
 Binary resolution: `CODEGRAPH_BIN` → `codegraph` on `PATH` →
 `~/.omo/codegraph/bin/codegraph` (where

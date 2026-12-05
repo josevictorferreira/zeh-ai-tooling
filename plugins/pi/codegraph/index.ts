@@ -84,11 +84,16 @@ function findBin(): string | null {
 /**
  * Nearest ancestor holding a `.codegraph/` index, the way git finds `.git/`.
  * `existsSync` follows symlinks on purpose — an OMO-managed project links
- * `.codegraph` into `~/.omo/codegraph/projects/`.
+ * `.codegraph` into `~/.omo/codegraph/projects/`. The walk stops below the
+ * home directory: `~/.codegraph/` holds the CLI's own state (daemons,
+ * telemetry), not an index, and would otherwise make every directory under
+ * `$HOME` look indexed.
  */
 function findIndexedRoot(cwd: string): string | null {
+  const home = resolve(homedir());
   let dir = resolve(cwd);
   for (;;) {
+    if (dir === home) return null;
     if (existsSync(join(dir, ".codegraph"))) return dir;
     const parent = dirname(dir);
     if (parent === dir) return null;
@@ -201,6 +206,8 @@ const PROJECT_PATH_PARAM = Type.Optional(
 );
 
 export default function (pi: ExtensionAPI) {
+  // Set by the graph harness for its children: worktrees never carry an index.
+  if (process.env.CODEGRAPH_DISABLE === "1") return;
   let registered = false;
   // Models trained on bash-first harnesses skip the promptGuidelines and grep
   // anyway, so the first text search of a session is bounced back once with a

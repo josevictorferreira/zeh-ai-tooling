@@ -207,10 +207,18 @@ export async function writePrompt(cwd: string, rootSessionId: string, id: string
 export interface InboxEntry {
   at: string;
   text: string;
+  /** Interrupt a running turn between tool calls instead of waiting for it to end. */
+  steer?: boolean;
 }
 
-export async function appendInbox(cwd: string, rootSessionId: string, id: string, text: string): Promise<void> {
-  const entry: InboxEntry = { at: new Date().toISOString(), text };
+export async function appendInbox(
+  cwd: string,
+  rootSessionId: string,
+  id: string,
+  text: string,
+  opts?: { steer?: boolean },
+): Promise<void> {
+  const entry: InboxEntry = { at: new Date().toISOString(), text, ...(opts?.steer ? { steer: true } : {}) };
   await appendFile(taskFile(cwd, rootSessionId, id, ".inbox.jsonl"), JSON.stringify(entry) + "\n", "utf8");
 }
 
