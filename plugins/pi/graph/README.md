@@ -39,6 +39,8 @@ node plugins/pi/graph/cli.ts <graph-dir> <command> [args]
 
 Invoking `cli.ts` with `PI_SUBAGENT_TASK` set exits with code `2` before opening the database.
 
+`apply`, `update-node`, `remediate`, `escalate` and `retry` refuse (exit `1`) while a live harness runs code other than the CLI's: Pi loads the extension once, but `cli.ts` runs fresh on every call, so after an update an old harness would misread new state (for example, ignore `retry`'s resume point and restart the node from its inputs). The harness records a hash of the extension's sources (`version.ts`) as `meta.harness_version` when it starts; `/graph-start` likewise refuses when the extension on disk changed after Pi loaded it.
+
 ## Agents
 
 Built-in graph agent types (registered via `subagents/types.ts`'s `registerTypes` and overridable with `~/.pi/agent/subagents/<name>.md`):
@@ -87,7 +89,7 @@ Skill names resolve from `~/.pi/agent/skills/` (the catalog). A name that matche
 - **Background `worktree_setup`:** setup runs asynchronously; the node shows `(setting up)` and the harness keeps polling other nodes. A setup interrupted by a restart is redone.
 - **Exclusive resources:** nodes with a common `locks` entry never run concurrently.
 - **Validation-only nodes** (`validation_only: true`) merge their inputs and launch only the validator.
-- **Research nodes** (`research: true`, default agent `investigator`) take at most one input and must have a dependent. They skip `worktree_setup`, change no code and get no validator: the harness checks `findings.md` itself (non-empty, a `## Sources` section, and every backticked repo path exists), nudges once on a miss, then marks the node `DONE` at the commit it started from and discards the worktree. Dependents get the findings in their prompt.
+- **Research nodes** (`research: true`, default agent `investigator`) take at most one input and must have a dependent. They skip `worktree_setup` when run by `investigator` (a QA agent doing a report-only run gets it), change no code and get no validator: the harness checks `findings.md` itself (non-empty, a `## Sources` section, and every backticked repo path exists), nudges once on a miss, then marks the node `DONE` at the commit it started from and discards the worktree. Dependents get the findings in their prompt.
 - **Builder blockers:** `blocked.md` sends the node to `NEEDS_HUMAN` (phase `blocked`) and the planner gets a `graph-failure` message, skipping a doomed validation.
 - **Host and remote side effects:** agents are told not to touch processes, devices, port mappings or caches they did not start, to register cleanup commands, and to change remote systems only within the plan's `allowed_side_effects` (passed into every node prompt).
 - **Graph children** run with `CODEGRAPH_DISABLE=1` (worktrees have no index) and without the `hindsight_retain` tool (unvalidated work must not become a stored lesson).

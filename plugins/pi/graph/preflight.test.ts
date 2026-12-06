@@ -233,3 +233,18 @@ test("lintDag suggests QA validators and flags live QA in builder DoDs", () => {
   assert.ok(notes.some((n) => n.includes("\"api\"") && n.includes("api-qa")));
   assert.ok(notes.some((n) => n.includes("\"live\"") && n.includes("headless")));
 });
+
+test("lintDag flags screenshots in builder DoDs, file fan-outs and QA agents used as builders", () => {
+  const notes = lintDag([
+    { id: "shots", task_description: "x", definition_of_done: "Commit an after-screenshot per row", validator_agent: "web-qa" },
+    { id: "fan", task_description: "Fix every RED and YELLOW row in .agents/graphs/0006/findings/triage.md", definition_of_done: "ok", validator_agent: "reviewer" },
+    { id: "cart", task_description: "Show all items in the cart with totals", definition_of_done: "ok", validator_agent: "reviewer" },
+    { id: "qa", task_description: "x", definition_of_done: "ok", work_agent: "web-qa", validator_agent: "web-qa" },
+    { id: "gate", task_description: "x", definition_of_done: "screenshots of every route", work_agent: "web-qa", validator_agent: "web-qa", validation_only: true },
+  ]);
+  assert.ok(notes.some((n) => n.includes("\"shots\"") && n.includes("headless")));
+  assert.ok(notes.some((n) => n.includes("\"fan\"") && n.includes("node_timeout_min")));
+  assert.ok(!notes.some((n) => n.includes("\"cart\"")));
+  assert.ok(notes.some((n) => n.includes("\"qa\"") && n.includes("research: true")));
+  assert.ok(!notes.some((n) => n.includes("\"gate\"")));
+});

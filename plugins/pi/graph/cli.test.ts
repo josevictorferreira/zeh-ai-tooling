@@ -207,6 +207,18 @@ test("retry puts a crash-failed node back and log prints harness events", () => 
     transition(store, "a", "WORKING", "FAILED", { failure_phase: "crash", failed_from: "WORKING" });
     store.close();
 
+    // a live harness that predates this CLI's code must be restarted first
+    const s1 = open(graphDir);
+    patchMeta(s1, { harness_pid: process.pid, harness_version: null });
+    s1.close();
+    const refused = runCli([graphDir, "retry", "a"]);
+    assert.equal(refused.code, 1);
+    assert.match(refused.stderr, /different graph extension code.*Restart/s);
+    const s1b = open(graphDir);
+    assert.equal(load(s1b).nodes[0].state, "FAILED");
+    patchMeta(s1b, { harness_pid: null });
+    s1b.close();
+
     assert.equal(runCli([graphDir, "retry", "a", "--work-model", "nope"]).code, 1);
     const retried = runCli([graphDir, "retry", "a", "--work-model", "velox/radagast"]);
     assert.equal(retried.code, 0, retried.stderr);

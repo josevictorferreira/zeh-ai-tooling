@@ -303,13 +303,17 @@ export function preflight(
 const MOBILE_RE = /\b(mobile|android|ios|emulator|simulator|react native|expo|on-device|device)\b/i;
 const WEB_RE = /\b(browser|web ui|page|route|form|layout|css|component|frontend|playwright)\b/i;
 const API_RE = /\b(endpoint|http|rest|graphql|api route|status code)\b/i;
-const LIVE_CHECK_RE = /\b(on (the )?(emulator|simulator|device)|in (a|the) (real )?browser|live (realm|service|server|environment)|manual(ly)? (qa|test))\b/i;
+const LIVE_CHECK_RE = /\b(on (the )?(emulator|simulator|device)|in (a|the) (real )?browser|live (realm|service|server|environment)|manual(ly)? (qa|test)|screenshots?|screen recordings?)\b/i;
+// "fix every row in triage.md": a fan-out over a file whose length is unknown when the graph is planned
+const FAN_OUT_RE = /\b(every|each|all)\b[^.\n]{0,40}?\b(rows?|items?|findings?|issues?|tickets?|complaints?)\b[^\n]{0,30}?\b(in|from|of)\s+`?\S+\.(md|json|csv|txt)\b/i;
+const QA_AGENTS = new Set(["web-qa", "mobile-qa", "api-qa"]);
 
 /**
  * Non-blocking planner hints printed by `apply` and `validate`: a node whose
  * text suggests mobile, browser or API work but keeps the default validator,
- * and a builder DoD that asks for device/browser/live checks a QA validator
- * should own.
+ * a builder DoD that asks for device/browser/live checks or screenshots a QA
+ * validator should own, a builder task that fans out over every item of a
+ * file, and a QA agent used as a committing builder.
  */
 export function lintDag(nodes: PreflightNode[]): string[] {
   const notes: string[] = [];
@@ -327,6 +331,16 @@ export function lintDag(nodes: PreflightNode[]): string[] {
     if (!n.validation_only && workAgent !== "designer" && LIVE_CHECK_RE.test(n.definition_of_done)) {
       notes.push(
         "node \"" + n.id + "\" asks its " + workAgent + " for device/browser/live checks; keep builder DoD items headless (typecheck, tests, lint, build) and leave live QA to a QA validator",
+      );
+    }
+    if (!n.validation_only && FAN_OUT_RE.test(n.task_description)) {
+      notes.push(
+        "node \"" + n.id + "\" works through every item of a file whose length is unknown when the graph is planned; one node must fit well inside node_timeout_min, so cap it (e.g. RED items only, or at most N) and leave the rest to a follow-up graph",
+      );
+    }
+    if (!n.validation_only && QA_AGENTS.has(workAgent)) {
+      notes.push(
+        "node \"" + n.id + "\" runs " + workAgent + " as a builder, which must commit; a report-only QA node should be research: true (no commit, findings.md checked by the harness, no validator)",
       );
     }
     if (validator === "reviewer" && LIVE_CHECK_RE.test(n.definition_of_done)) {

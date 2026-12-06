@@ -28,6 +28,7 @@ import { buildKickoffPrompt } from "./prompts.ts";
 import { renderAscii, renderMermaid, renderSummaryLine, renderWidgetLines } from "./render.ts";
 import { init, load, open, patchMeta, type GraphSnapshot } from "./store.ts";
 import { readSessionUsage } from "./telemetry.ts";
+import { CODE_VERSION, computeCodeVersion } from "./version.ts";
 
 const EXT_DIR = dirname(fileURLToPath(import.meta.url));
 const EXT_ENTRY = fileURLToPath(import.meta.url);
@@ -501,6 +502,10 @@ export default function graphExtension(pi: ExtensionAPI) {
       const isDirty = gitCheck.errors.some((e) => e.includes("working tree is dirty"));
       if (!(await findOnPath("tmux"))) {
         errors.push("tmux not found on PATH.");
+      }
+
+      if (computeCodeVersion() !== CODE_VERSION) {
+        errors.push("The graph extension was updated on disk after this Pi process loaded it; quit and restart Pi so the harness runs the installed code.");
       }
 
       const dag = checkDag(snap.nodes);

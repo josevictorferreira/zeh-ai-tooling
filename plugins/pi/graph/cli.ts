@@ -17,6 +17,7 @@ import {
   type NodePatch,
   type RemediationSpec,
 } from "./store.ts";
+import { harnessMismatch } from "./version.ts";
 
 // Standalone Node CLI for planner and re-planner graph mutations.
 // Runs directly under plain `node` with no Pi imports or build step.
@@ -156,6 +157,9 @@ function assertAgentKnown(role: string, name: string | undefined, known: Readonl
   }
 }
 
+// Commands that change a graph a live harness may be running.
+const MUTATING_COMMANDS = new Set(["apply", "update-node", "remediate", "escalate", "retry"]);
+
 function main(): void {
   // Firm access control (§3.6): subagents may never invoke the Graph CLI.
   if (process.env.PI_SUBAGENT_TASK) {
@@ -172,6 +176,13 @@ function main(): void {
 
   const graphDir = resolveGraphDir(parsed.graphDir);
   const store = open(graphDir);
+  if (MUTATING_COMMANDS.has(parsed.command)) {
+    const mismatch = harnessMismatch(load(store).meta);
+    if (mismatch) {
+      store.close();
+      die(mismatch);
+    }
+  }
 
   try {
     switch (parsed.command) {

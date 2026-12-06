@@ -40,6 +40,8 @@ export interface MetaRecord {
   /** External side effects nodes may cause (e.g. "may create test users in realm X"). */
   allowed_side_effects: string | null;
   harness_pid: number | null;
+  /** Source hash of the harness code the running Pi loaded (see version.ts). */
+  harness_version: string | null;
   created_at: string;
   approved_at: string | null;
   completed_at: string | null;
@@ -216,6 +218,7 @@ CREATE TABLE IF NOT EXISTS meta (
   summary TEXT,
   allowed_side_effects TEXT,
   harness_pid INTEGER,
+  harness_version TEXT,
   created_at TEXT NOT NULL,
   approved_at TEXT,
   completed_at TEXT
@@ -331,6 +334,7 @@ const META_PATCH_COLUMNS = new Set([
   "summary",
   "allowed_side_effects",
   "harness_pid",
+  "harness_version",
   "approved_at",
   "completed_at",
 ]);
@@ -429,6 +433,7 @@ function hydrateMeta(row: Record<string, unknown>): MetaRecord {
     summary: row.summary == null ? null : String(row.summary),
     allowed_side_effects: row.allowed_side_effects == null ? null : String(row.allowed_side_effects),
     harness_pid: row.harness_pid == null ? null : Number(row.harness_pid),
+    harness_version: row.harness_version == null ? null : String(row.harness_version),
     created_at: String(row.created_at),
     approved_at: row.approved_at == null ? null : String(row.approved_at),
     completed_at: row.completed_at == null ? null : String(row.completed_at),
@@ -459,6 +464,7 @@ const MIGRATIONS: ReadonlyArray<readonly [table: string, column: string, ddl: st
   ["sessions", "cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"],
   ["meta", "summary", "TEXT"],
   ["meta", "allowed_side_effects", "TEXT"],
+  ["meta", "harness_version", "TEXT"],
   ["nodes", "validation_only", "INTEGER NOT NULL DEFAULT 0"],
   ["nodes", "research", "INTEGER NOT NULL DEFAULT 0"],
   ["nodes", "locks", "TEXT NOT NULL DEFAULT '[]'"],

@@ -58,6 +58,7 @@ import {
   type Store,
 } from "./store.ts";
 import { isLastAssistantEmptyStop, readSessionUsage, type UsageTotals } from "./telemetry.ts";
+import { CODE_VERSION } from "./version.ts";
 
 // Deterministic DAG scheduler and node lifecycle harness (§3.8, §3.9).
 // No Pi SDK imports — all side effects are injected via GraphRunner so
@@ -239,8 +240,8 @@ export class GraphHarness {
 
   start(): void {
     if (this.timer || this.stopped) return;
-    patchMeta(this.store, { harness_pid: process.pid });
-    this.event("harness-start", undefined, { pid: process.pid });
+    patchMeta(this.store, { harness_pid: process.pid, harness_version: CODE_VERSION });
+    this.event("harness-start", undefined, { pid: process.pid, version: CODE_VERSION });
     void this.step();
     this.timer = setInterval(() => {
       void this.step();
@@ -775,8 +776,8 @@ export class GraphHarness {
       ...(after === "start" && !resumed ? { start_sha: wt.startSha } : {}),
     });
 
-    // research reads code and docs; it does not need dependencies installed
-    const setupCmd = node.research ? undefined : snap.meta.worktree_setup?.trim();
+    // the investigator reads code and docs and needs no dependencies; a QA research run starts the app
+    const setupCmd = node.research && node.work_agent === "investigator" ? undefined : snap.meta.worktree_setup?.trim();
     if (setupCmd) {
       const job: SetupJob = { after, done: false };
       this.setups.set(node.id, job);
