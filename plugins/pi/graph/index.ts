@@ -160,7 +160,6 @@ function loadGraphAgentDefs(): SubagentType[] {
       model?: string[] | string;
       models?: string[] | string;
       fallbackModel?: string;
-      requires?: string[] | string;
     }>(raw);
     const fm = parsed.frontmatter;
     const toList = (v: string[] | string | undefined): string[] | undefined => {
@@ -179,27 +178,6 @@ function loadGraphAgentDefs(): SubagentType[] {
     });
   }
   return defs;
-}
-
-function toStringList(v: unknown): string[] {
-  if (Array.isArray(v)) return v.map((x) => String(x).trim()).filter(Boolean);
-  if (typeof v === "string" && v.trim()) return [v.trim()];
-  return [];
-}
-
-/** Commands an agent declares in frontmatter `requires:`; a user override file wins over the bundled one. */
-function agentRequires(name: string): string[] {
-  for (const dir of [join(getAgentDir(), "subagents"), AGENTS_DIR]) {
-    const file = join(dir, name + ".md");
-    if (!existsSync(file)) continue;
-    try {
-      const fm = parseFrontmatter<{ requires?: string[] | string }>(readFileSync(file, "utf8")).frontmatter;
-      return toStringList(fm.requires);
-    } catch {
-      return [];
-    }
-  }
-  return [];
 }
 
 export function normalizeGoal(raw: string): string {
@@ -284,7 +262,7 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function makeSubagentRunner(exec: Exec, ctx: ExtensionContext, repoDir: string): GraphRunner {
+function makeSubagentRunner(exec: Exec, ctx: ExtensionContext): GraphRunner {
   const stateCwd = defaultStateCwd(ctx);
   return {
     async launch(req) {
@@ -337,16 +315,6 @@ function makeSubagentRunner(exec: Exec, ctx: ExtensionContext, repoDir: string):
       } catch {
         return undefined;
       }
-    },
-    async unmetRequirement(agentType) {
-      for (const cmd of agentRequires(agentType)) {
-        const res = await exec("sh", ["-c", cmd], { cwd: repoDir, timeout: 15_000 });
-        if (res.code !== 0) {
-          const detail = (res.stderr || res.stdout).trim().split("\n")[0];
-          return "agent \"" + agentType + "\" requires `" + cmd + "` to succeed (exit " + res.code + (detail ? ": " + detail : "") + ")";
-        }
-      }
-      return undefined;
     },
   };
 }
@@ -533,7 +501,6 @@ export default function graphExtension(pi: ExtensionAPI) {
           } catch (err) {
             errors.push("Agent \"" + agentName + "\": " + (err as Error).message);
           }
-          // `requires:` (a device, a service) is checked by the harness when a node using the agent is about to start
         }
         for (const model of [node.work_model, node.validator_model]) {
           if (!model) continue;
@@ -591,7 +558,7 @@ export default function graphExtension(pi: ExtensionAPI) {
         activeHarness = undefined;
       }
 
-      const runner = makeSubagentRunner(exec, ctx, repoDir);
+      const runner = makeSubagentRunner(exec, ctx);
       const harness = new GraphHarness({
         repoDir,
         graphDir,
