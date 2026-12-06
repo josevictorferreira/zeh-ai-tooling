@@ -284,7 +284,7 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function makeSubagentRunner(exec: Exec, ctx: ExtensionContext): GraphRunner {
+function makeSubagentRunner(exec: Exec, ctx: ExtensionContext, repoDir: string): GraphRunner {
   const stateCwd = defaultStateCwd(ctx);
   return {
     async launch(req) {
@@ -337,6 +337,16 @@ function makeSubagentRunner(exec: Exec, ctx: ExtensionContext): GraphRunner {
       } catch {
         return undefined;
       }
+    },
+    async unmetRequirement(agentType) {
+      for (const cmd of agentRequires(agentType)) {
+        const res = await exec("sh", ["-c", cmd], { cwd: repoDir, timeout: 15_000 });
+        if (res.code !== 0) {
+          const detail = (res.stderr || res.stdout).trim().split("\n")[0];
+          return "agent \"" + agentType + "\" requires `" + cmd + "` to succeed (exit " + res.code + (detail ? ": " + detail : "") + ")";
+        }
+      }
+      return undefined;
     },
   };
 }
@@ -523,15 +533,7 @@ export default function graphExtension(pi: ExtensionAPI) {
           } catch (err) {
             errors.push("Agent \"" + agentName + "\": " + (err as Error).message);
           }
-          for (const cmd of agentRequires(agentName)) {
-            const res = await pi.exec("sh", ["-c", cmd], { cwd: repoDir, timeout: 15_000 });
-            if (res.code !== 0) {
-              const detail = (res.stderr || res.stdout).trim().split("\n")[0];
-              errors.push(
-                "Agent \"" + agentName + "\" requires `" + cmd + "` to succeed (exit " + res.code + (detail ? ": " + detail : "") + ").",
-              );
-            }
-          }
+          // `requires:` (a device, a service) is checked by the harness when a node using the agent is about to start
         }
         for (const model of [node.work_model, node.validator_model]) {
           if (!model) continue;
@@ -589,7 +591,7 @@ export default function graphExtension(pi: ExtensionAPI) {
         activeHarness = undefined;
       }
 
-      const runner = makeSubagentRunner(exec, ctx);
+      const runner = makeSubagentRunner(exec, ctx, repoDir);
       const harness = new GraphHarness({
         repoDir,
         graphDir,

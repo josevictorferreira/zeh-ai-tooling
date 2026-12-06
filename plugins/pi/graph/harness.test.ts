@@ -114,6 +114,7 @@ class FakeRunner implements GraphRunner {
   }
 
   fallback?: string;
+  unmetRequirement?: (agentType: string) => Promise<string | undefined>;
 
   async fallbackModel(): Promise<string | undefined> {
     return this.fallback;
@@ -969,6 +970,65 @@ test("a research node that never writes valid findings fails after one nudge", a
     assert.match(r.failure_reason ?? "", /findings file .* missing or empty/);
     assert.equal(r.commit_sha, null);
     assert.equal([...runner.tasks.values()][0].nudges.length, 1);
+    harness.close();
+  } finally {
+    rmSync(join(repoDir, ".."), { recursive: true, force: true });
+  }
+});
+
+test("a node whose agent has an unmet requirement waits alone; the rest of the graph runs", async () => {
+  const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
+  try {
+    const store = init(graphDir, { id: "0001-demo", goal: "Requires", maxParallel: 2 });
+    applyGraph(store, {
+      nodes: [
+        { id: "web", task_description: "Add web.txt", definition_of_done: "web.txt exists" },
+        { id: "mob", task_description: "Add mob.txt", definition_of_done: "mob.txt exists", validator_agent: "mobile-qa" },
+        { id: "d", input_node_ids: ["web", "mob"], task_description: "Add d.txt", definition_of_done: "all files exist" },
+      ],
+    });
+    patchMeta(store, { base_branch: "main", base_sha: baseSha, status: "RUNNING" });
+    store.close();
+
+    let device = false;
+    let checks = 0;
+    const runner = new FakeRunner((_id, req, task) => {
+      if (req.title.startsWith("work:")) {
+        const nodeId = req.title.slice(5);
+        commitFile(req.cwd, nodeId + ".txt", nodeId + "\n", "add " + nodeId);
+        writeHandoff(req);
+      } else {
+        writeVerdict(req, "pass");
+      }
+      task.snap = { ...task.snap, status: "idle", turns: 1 };
+    });
+    runner.unmetRequirement = async (agent: string) => {
+      if (agent !== "mobile-qa") return undefined;
+      checks++;
+      return device ? undefined : "agent \"mobile-qa\" requires `adb get-state` to succeed (exit 1)";
+    };
+
+    let clock = Date.parse("2026-12-06T12:00:00Z");
+    const notes: string[] = [];
+    const harness = new GraphHarness({
+      repoDir,
+      graphDir,
+      cliPath: "/fake/cli.ts",
+      agentDir,
+      runner,
+      now: () => clock,
+      callbacks: { onNotify: (text) => notes.push(text) },
+    });
+
+    await runUntil(harness, () => load(harness.store).nodes.find((n) => n.id === "web")!.state === "DONE");
+    for (let i = 0; i < 5; i++) await harness.step();
+    assert.equal(load(harness.store).nodes.find((n) => n.id === "mob")!.state, "WAITING");
+    assert.equal(checks, 1, "rechecked only after REQUIREMENT_RECHECK_MS");
+    assert.equal(notes.filter((n) => n.includes("mob") && n.includes("adb get-state")).length, 1);
+
+    device = true;
+    clock += 31_000;
+    await runUntil(harness, () => load(harness.store).meta.status === "DONE");
     harness.close();
   } finally {
     rmSync(join(repoDir, ".."), { recursive: true, force: true });

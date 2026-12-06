@@ -65,6 +65,8 @@ import { CODE_VERSION } from "./version.ts";
 // every state-machine path is unit-testable under plain `node --test`.
 
 const POLL_MS = 2_000;
+// How often a node held by an unmet agent requirement (e.g. no emulator) is rechecked.
+const REQUIREMENT_RECHECK_MS = 30_000;
 const MAX_RESPAWNS = 2;
 const MAX_EMPTY_RETRIES = 2;
 /** Share of a session's time budget after which it is told to wrap up. */
@@ -106,6 +108,8 @@ export interface GraphRunner {
   isEmptyStop?(sessionFile: string | null | undefined, agent: AgentSnapshot): boolean;
   /** The agent type's `fallbackModel`, used for relaunches after a provider error. */
   fallbackModel?(agentType: string): Promise<string | undefined>;
+  /** Why the agent type cannot run now (a failing `requires:` command), or undefined. */
+  unmetRequirement?(agentType: string): Promise<string | undefined>;
 }
 
 export interface HarnessCallbacks {
@@ -185,6 +189,8 @@ export class GraphHarness {
   private nextModel = new Map<string, string>();
   private setups = new Map<string, SetupJob>();
   private lastStalledSig: string | undefined;
+  /** Nodes held in WAITING by an unmet agent requirement: last check time and reason. */
+  private heldNodes = new Map<string, { at: number; reason: string }>();
 
   constructor(opts: HarnessOptions) {
     this.repoDir = opts.repoDir;
@@ -308,6 +314,7 @@ export class GraphHarness {
       for (const node of schedule.launch) {
         const full = loadNode(this.store, node.id);
         if (!full || full.state !== "WAITING") continue;
+        if (await this.heldByRequirement(full)) continue;
         await this.startNode(full, snap);
         mutated = true;
       }
@@ -366,6 +373,37 @@ export class GraphHarness {
     } finally {
       this.stepping = false;
     }
+  }
+
+  /**
+   * True while one of the node's agents has a failing `requires:` command (no
+   * device, service down). Only this node waits; the rest of the graph runs.
+   * Rechecked every REQUIREMENT_RECHECK_MS; the user is told once per reason.
+   */
+  private async heldByRequirement(node: NodeRecord): Promise<boolean> {
+    if (!this.runner.unmetRequirement) return false;
+    const held = this.heldNodes.get(node.id);
+    if (held && this.now() - held.at < REQUIREMENT_RECHECK_MS) return true;
+    const agents = [
+      ...(node.validation_only ? [] : [node.work_agent]),
+      ...(node.research ? [] : [node.validator_agent]),
+    ];
+    let reason: string | undefined;
+    for (const agent of new Set(agents)) {
+      reason = await this.runner.unmetRequirement(agent);
+      if (reason) break;
+    }
+    if (!reason) {
+      if (held) this.event("requirement-met", node.id);
+      this.heldNodes.delete(node.id);
+      return false;
+    }
+    this.heldNodes.set(node.id, { at: this.now(), reason });
+    if (held?.reason !== reason) {
+      this.event("requirement-unmet", node.id, { reason });
+      this.callbacks.onNotify?.("Node " + node.id + " is waiting: " + reason + ". It starts once that succeeds.", "warning");
+    }
+    return true;
   }
 
   private async collectUsage(sessionFile: string | null | undefined): Promise<UsageTotals | undefined> {
