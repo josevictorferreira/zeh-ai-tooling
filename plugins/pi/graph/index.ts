@@ -202,6 +202,7 @@ const SLUG_STOP_WORDS = new Set([
 export function slugGoal(goal: string): string {
   const all = normalizeGoal(goal)
     .toLowerCase()
+    .replace(/['’]/g, "") // "let's" -> "lets", a stop word, not "let" + "s"
     .replace(/[^a-z0-9]+/g, " ")
     .trim()
     .split(/\s+/)
@@ -222,6 +223,22 @@ function listGraphIds(repoDir: string): string[] {
   return readdirSync(root)
     .filter((entry) => /^\d{4}-/.test(entry) && existsSync(join(root, entry, "graph.db")))
     .sort();
+}
+
+/** The settings of the repo's latest graph, from its exported `graph.json`. */
+function readPreviousSettings(repoDir: string): { graphId: string; settings: Record<string, unknown> } | undefined {
+  const graphId = listGraphIds(repoDir).at(-1);
+  if (!graphId) return undefined;
+  try {
+    const meta = JSON.parse(readFileSync(join(graphsRootOf(repoDir), graphId, "graph.json"), "utf8")).meta;
+    const settings: Record<string, unknown> = {};
+    for (const key of ["max_parallel", "max_rework_depth", "node_timeout_min", "worktree_setup", "allowed_side_effects"]) {
+      if (meta?.[key] != null) settings[key] = meta[key];
+    }
+    return { graphId, settings };
+  } catch {
+    return undefined;
+  }
 }
 
 function nextGraphId(repoDir: string, goal: string): string {
@@ -397,6 +414,10 @@ export default function graphExtension(pi: ExtensionAPI) {
         return;
       }
 
+      const previousSettings = readPreviousSettings(repoDir);
+      const referencedDocs = [...goal.matchAll(/@(\S+)/g)]
+        .map((m) => m[1].replace(/[.,;:)]+$/, ""))
+        .filter((p) => existsSync(resolve(ctx.cwd, p)));
       const id = nextGraphId(repoDir, goal);
       const graphDir = join(graphsRootOf(repoDir), id);
       mkdirSync(graphDir, { recursive: true });
@@ -422,6 +443,8 @@ export default function graphExtension(pi: ExtensionAPI) {
         goal,
         availableAgents,
         planProvided: Boolean(planSource),
+        previousSettings,
+        referencedDocs: planSource ? undefined : referencedDocs,
       });
 
       ctx.ui.notify("Created graph " + id + " at " + graphDir, "info");

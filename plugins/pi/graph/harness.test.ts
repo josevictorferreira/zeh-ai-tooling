@@ -63,6 +63,8 @@ interface FakeTask {
   snap: AgentSnapshot;
   usage?: UsageTotals;
   emptyStop?: boolean;
+  /** Tool calls since the latest nudge, as `toolCallsSinceNudge` reports them. */
+  toolCalls?: number;
   nudges: string[];
   steers: string[];
 }
@@ -152,6 +154,13 @@ class FakeRunner implements GraphRunner {
       if (t.snap.sessionFile === sessionFile) return Boolean(t.emptyStop);
     }
     return false;
+  }
+
+  toolCallsSinceNudge(sessionFile: string | null | undefined): number {
+    for (const t of this.tasks.values()) {
+      if (t.snap.sessionFile === sessionFile) return t.toolCalls ?? 0;
+    }
+    return 0;
   }
 }
 
@@ -969,6 +978,66 @@ test("a research node that never writes valid findings fails after one nudge", a
     assert.match(r.failure_reason ?? "", /findings file .* missing or empty/);
     assert.equal(r.commit_sha, null);
     assert.equal([...runner.tasks.values()][0].nudges.length, 1);
+    harness.close();
+  } finally {
+    rmSync(join(repoDir, ".."), { recursive: true, force: true });
+  }
+});
+
+test("a research node that keeps working after a nudge is nudged again", async () => {
+  const { repoDir, graphDir, agentDir } = makeTempRepo();
+  try {
+    execFileSync("mkdir", ["-p", join(repoDir, "src")]);
+    const baseSha = commitFile(repoDir, "src/app.ts", "export {};\n", "add app");
+    setupGraph(graphDir, baseSha, [
+      { id: "r", research: true, task_description: "Q", definition_of_done: "A" },
+      { id: "b", input_node_ids: ["r"], task_description: "Build", definition_of_done: "ok" },
+    ]);
+    const runner = new FakeRunner(
+      (_id, req, task) => {
+        if (req.title === "work:r") task.snap = { ...task.snap, status: "idle", turns: 1 };
+      },
+      (_id, _message, task) => {
+        if (task.nudges.length === 1) {
+          // answers the first nudge with more research but stops before writing findings
+          task.toolCalls = 4;
+        } else {
+          writeFileSync(join(task.req.env.PI_GRAPH_NODE_DIR, "findings.md"), "See `src/app.ts`.\n\n## Sources\n- `src/app.ts`\n");
+        }
+        task.snap = { ...task.snap, status: "idle", turns: task.snap.turns + 1 };
+      },
+    );
+    const harness = new GraphHarness({ repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner });
+    await runUntil(harness, () => load(harness.store).nodes.find((n) => n.id === "r")!.state === "DONE");
+    assert.equal([...runner.tasks.values()][0].nudges.length, 2);
+    harness.close();
+  } finally {
+    rmSync(join(repoDir, ".."), { recursive: true, force: true });
+  }
+});
+
+test("a work node with nothing to change is told to make an empty commit, not invent an edit", async () => {
+  const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
+  try {
+    setupGraph(graphDir, baseSha, [{ id: "n1", task_description: "Review", definition_of_done: "no issues" }]);
+    const runner = new FakeRunner(
+      (_id, req, task) => {
+        if (req.title === "work:n1") {
+          writeHandoff(req, "# Handoff\nNothing to change.\n");
+        } else {
+          writeVerdict(req, "pass");
+        }
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      },
+      (_id, message, task) => {
+        assert.match(message, /no new commit/);
+        assert.match(message, /git commit --allow-empty/);
+        git(task.req.cwd, "commit", "--allow-empty", "-m", "review: no change needed");
+        task.snap = { ...task.snap, status: "idle", turns: 2 };
+      },
+    );
+    const harness = new GraphHarness({ repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner });
+    await runUntil(harness, () => load(harness.store).meta.status === "DONE");
     harness.close();
   } finally {
     rmSync(join(repoDir, ".."), { recursive: true, force: true });

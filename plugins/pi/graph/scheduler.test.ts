@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { plan } from "./scheduler.ts";
-import { isLastAssistantEmptyStop, readSessionUsage } from "./telemetry.ts";
+import { isLastAssistantEmptyStop, readSessionUsage, toolCallsSinceLastUser } from "./telemetry.ts";
 import type { MetaRecord, NodeRecord } from "./store.ts";
 
 function makeMeta(overrides: Partial<MetaRecord> = {}): MetaRecord {
@@ -202,6 +202,29 @@ test("isLastAssistantEmptyStop detects thinking-only empty stops", () => {
       "utf8",
     );
     assert.equal(isLastAssistantEmptyStop(errFile), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("toolCallsSinceLastUser counts only tool calls after the latest user message", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-graph-tool-calls-"));
+  try {
+    const file = join(dir, "s.jsonl");
+    const call = { type: "toolCall", name: "bash" };
+    writeFileSync(
+      file,
+      [
+        { type: "message", message: { role: "assistant", content: [call, call] } },
+        { type: "message", message: { role: "user", content: "nudge" } },
+        { type: "message", message: { role: "assistant", content: [{ type: "text", text: "ok" }, call] } },
+        { type: "message", message: { role: "toolResult", content: [] } },
+        { type: "message", message: { role: "assistant", content: [{ type: "text", text: "Let me check…" }] } },
+      ].map((e) => JSON.stringify(e)).join("\n") + "\n",
+      "utf8",
+    );
+    assert.equal(toolCallsSinceLastUser(file), 1);
+    assert.equal(toolCallsSinceLastUser(join(dir, "missing.jsonl")), 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

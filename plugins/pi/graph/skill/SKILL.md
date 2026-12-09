@@ -61,6 +61,9 @@ Atomically inserts a remediation node `R` (`remediates = failed-id`, copies `inp
 rewires downstream inputs from `failed-id` to `R`, increments `rework_depth`).
 - Refused when `rework_depth >= max_rework_depth` unless `--human` is passed (after consulting the user).
 - `--human` is also required to remediate a `NEEDS_HUMAN` node, and resets `rework_depth` to `0`.
+- The file takes `id`, `task_description`, `definition_of_done` and, optionally, `work_agent`,
+  `validator_agent`, `work_model` and `validator_model`; each one left out is copied from the failed node.
+  Name the remediation after the original node, not the previous fix: `p3-fix1`, `p3-fix2`, not `p3-fix1-fix2`.
 
 ```sh
 node /path/to/graph/cli.ts .agents/graphs/0001-auth remediate api-auth fix.json --class implementation
@@ -195,11 +198,12 @@ When a node fails during execution, the harness sends a `graph-failure` steer me
 3. **Infrastructure failures (`crash` phase) are not rework.** If a CLI command refuses because the running harness was loaded from different code, do not work around it: tell the user to restart Pi (`/graph-stop`, quit, start Pi, `/graph-start`) and rerun the command afterwards. The harness already retried: crashes are respawned twice, provider errors are retried three times with backoff (30 s, 2 min, 5 min) and on the agent's `fallbackModel`. If the cause is still infrastructure (the provider or model is down, the node timed out while making progress, the pane died), do NOT create a remediation node. Run `<cli> retry <id>`, adding `--work-model` / `--validator-model` to move off a failing model; the node resumes where it failed (committed work is kept, validation reruns) without consuming rework depth. Model ids look like `provider/id` (e.g. `velox/glm-5-4`); tell the user if every model is failing.
 4. **Classify the failure:**
    - **Implementation failure** (bug, missing test, missed DoD item, merge error) AND `rework_depth < max_rework_depth`:
-     Write a remediation JSON file (`{ "id": "<node>-fix<depth+1>", "task_description": "...", "definition_of_done": "..." }`) with targeted instructions addressing the exact findings, and run:
+     Write a remediation JSON file (`{ "id": "<original-node>-fix<depth+1>", "task_description": "...", "definition_of_done": "..." }`, plus optional `work_agent` / `validator_agent` / `work_model` / `validator_model`) with targeted instructions addressing the exact findings, and run:
      ```sh
      <cli> remediate <failed-id> <remediate.json> --class implementation
      ```
      Note: the remediation node's worktree starts from the failed node's `commit_sha` (including any WIP commit), so it builds on prior progress rather than starting from scratch.
+     When a remediation itself fails (`rework_depth >= 1`), do not send the same agent and model again: set `work_agent` to `debugger`, or `work_model` to a stronger model, in the next remediation file. Concurrency and security fixes especially tend to fail round after round on the same model.
    - **Spec / plan failure** (ambiguous, contradictory, or impossible DoD, missing external secret/dependency) OR **depth limit reached (`rework_depth >= max_rework_depth`)**:
      Do NOT retry blindly. Escalate immediately:
      ```sh

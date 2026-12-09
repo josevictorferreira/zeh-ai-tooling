@@ -286,3 +286,16 @@ test("replanner prompt for a crash offers retry and for a blocked node asks for 
   assert.match(blocked, /realm i18n disabled/);
   assert.match(blocked, /--human/);
 });
+
+test("buildKickoffPrompt offers the previous graph's settings and starts from referenced docs", () => {
+  const base = { graphDir: "/g", cliPath: "/c.ts", skillPath: "/s.md", nodeBin: "node", goal: "x", availableAgents: ["builder"] };
+  const previousSettings = { graphId: "0008-x", settings: { node_timeout_min: 90, worktree_setup: "npm ci" } };
+  const k = buildKickoffPrompt({ ...base, previousSettings, referencedDocs: [".agents/specs/0014/plan.md"] });
+  assert.match(k, /previous graph `0008-x`/);
+  assert.match(k, /"worktree_setup":"npm ci"/);
+  assert.match(k, /references `\.agents\/specs\/0014\/plan\.md`.*do NOT brainstorm/);
+  const plain = buildKickoffPrompt(base);
+  assert.doesNotMatch(plain, /previous graph/);
+  assert.match(plain, /1\. Load and follow the `brainstorming` skill/);
+  assert.match(buildKickoffPrompt({ ...base, planProvided: true, previousSettings }), /previous graph `0008-x`/);
+});

@@ -90,6 +90,9 @@ function contextSection(ctx: NodeContext | undefined): string[] {
     );
   }
   lines.push(
+    "- **Long commands:** give every `bash` call that runs tests, builds or servers a `timeout`, and wrap test runs in `timeout <seconds>` so a hang ends instead of eating your time budget. Never search from `/` or `$HOME` (`find /`, `rg ~`): look in the worktree and its `node_modules`, or ask the package manager.",
+  );
+  lines.push(
     "- **Allowed external side effects:** " +
       (ctx.allowedSideEffects && ctx.allowedSideEffects.trim()
         ? ctx.allowedSideEffects.trim()
@@ -122,10 +125,20 @@ export function buildKickoffPrompt(opts: {
   availableAgents: string[];
   /** plan.md was supplied with `/graph --plan`; skip brainstorming. */
   planProvided?: boolean;
+  /** Settings of the repo's most recent earlier graph, offered as defaults. */
+  previousSettings?: { graphId: string; settings: Record<string, unknown> };
+  /** Existing files the goal mentions as `@path`. */
+  referencedDocs?: string[];
 }): string {
   const cliCmd = shellQuote(opts.nodeBin) + " " + shellQuote(opts.cliPath) + " " + shellQuote(opts.graphDir);
   const planPath = opts.graphDir + "/plan.md";
   const draftPath = opts.graphDir + "/graph.draft.json";
+  const previous = opts.previousSettings
+    ? [
+      "   - The previous graph `" + opts.previousSettings.graphId + "` used these `settings`; reuse them (especially `worktree_setup`) unless this plan needs different ones:",
+      "     `" + JSON.stringify(opts.previousSettings.settings) + "`",
+    ]
+    : [];
 
   if (opts.planProvided) {
     return [
@@ -141,6 +154,7 @@ export function buildKickoffPrompt(opts: {
       "1. Read `" + planPath + "`.",
       "2. Read `" + opts.skillPath + "` for the Graph CLI reference and DAG sizing rules.",
       "   - Available agents: " + [...opts.availableAgents].sort().join(", "),
+      ...previous,
       "3. Write `" + draftPath + "` and apply + validate it:",
       "   ```sh",
       "   " + cliCmd + " apply " + shellQuote(draftPath),
@@ -165,7 +179,9 @@ export function buildKickoffPrompt(opts: {
     "2. STOP after writing `" + planPath + "` — do NOT invoke any implementation-plan skill or start implementing code.",
     "",
     "## Workflow",
-    "1. Load and follow the `brainstorming` skill to resolve ambiguities and agree an explicit, testable Definition of Done with the user (honoring the two overrides above).",
+    opts.referencedDocs && opts.referencedDocs.length > 0
+      ? "1. The goal references " + opts.referencedDocs.map((d) => "`" + d + "`").join(", ") + ". Read them first. If they already settle the design and a checkable Definition of Done, do NOT brainstorm: list any open questions in one message, then base `" + planPath + "` on them. Otherwise load and follow the `brainstorming` skill for what they leave open (honoring the two overrides above)."
+      : "1. Load and follow the `brainstorming` skill to resolve ambiguities and agree an explicit, testable Definition of Done with the user (honoring the two overrides above).",
     "2. Write `" + planPath + "` with these exact fixed sections (describe WHAT is built and HOW it is accepted — no graph topology, agents, or models):",
     "   - `## Goal`",
     "   - `## Scope` (In scope / Out of scope)",
@@ -173,6 +189,7 @@ export function buildKickoffPrompt(opts: {
     "   - `## Definition of Done` (checkable items)",
     "3. Read `" + opts.skillPath + "` for the Graph CLI reference and DAG sizing rules.",
     "   - Available agents: " + [...opts.availableAgents].sort().join(", "),
+    ...previous,
     "4. Write `" + draftPath + "` and apply + validate it:",
     "   ```sh",
     "   " + cliCmd + " apply " + shellQuote(draftPath),

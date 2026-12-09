@@ -98,3 +98,36 @@ export function isLastAssistantEmptyStop(sessionFile: string | null | undefined)
   }
   return false;
 }
+
+/**
+ * Counts the tool calls the assistant made after the latest user message in
+ * `sessionFile` (e.g. after a harness nudge): zero means the agent answered the
+ * nudge without doing anything.
+ */
+export function toolCallsSinceLastUser(sessionFile: string | null | undefined): number {
+  if (!sessionFile || !existsSync(sessionFile)) return 0;
+  let raw: string;
+  try {
+    raw = readFileSync(sessionFile, "utf8");
+  } catch {
+    return 0;
+  }
+  let count = 0;
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const entry = JSON.parse(line) as {
+        type?: string;
+        message?: { role?: string; content?: string | Array<{ type?: string }> };
+      };
+      if (entry.type !== "message") continue;
+      if (entry.message?.role === "user") count = 0;
+      else if (entry.message?.role === "assistant" && Array.isArray(entry.message.content)) {
+        count += entry.message.content.filter((block) => block?.type === "toolCall").length;
+      }
+    } catch {
+      // skip malformed or partial trailing line
+    }
+  }
+  return count;
+}

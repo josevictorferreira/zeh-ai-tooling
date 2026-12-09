@@ -57,7 +57,7 @@ import {
   type SessionRole,
   type Store,
 } from "./store.ts";
-import { isLastAssistantEmptyStop, readSessionUsage, type UsageTotals } from "./telemetry.ts";
+import { isLastAssistantEmptyStop, readSessionUsage, toolCallsSinceLastUser, type UsageTotals } from "./telemetry.ts";
 import { CODE_VERSION } from "./version.ts";
 
 // Deterministic DAG scheduler and node lifecycle harness (§3.8, §3.9).
@@ -67,6 +67,8 @@ import { CODE_VERSION } from "./version.ts";
 const POLL_MS = 2_000;
 const MAX_RESPAWNS = 2;
 const MAX_EMPTY_RETRIES = 2;
+/** Completion nudges per session; every nudge after the first needs tool calls since the previous one. */
+const MAX_NUDGES = 3;
 /** Share of a session's time budget after which it is told to wrap up. */
 const WARN_FRACTION = 0.8;
 /** Wait before each relaunch after a provider error; its length is the retry limit. */
@@ -104,6 +106,8 @@ export interface GraphRunner {
   close(taskId: string): Promise<void>;
   readUsage?(sessionFile: string): Promise<UsageTotals | undefined>;
   isEmptyStop?(sessionFile: string | null | undefined, agent: AgentSnapshot): boolean;
+  /** Tool calls made since the latest user message (a nudge); defaults to reading the session file. */
+  toolCallsSinceNudge?(sessionFile: string | null | undefined, agent: AgentSnapshot): number;
   /** The agent type's `fallbackModel`, used for relaunches after a provider error. */
   fallbackModel?(agentType: string): Promise<string | undefined>;
 }
@@ -174,7 +178,7 @@ export class GraphHarness {
   private stepping = false;
   private stopped = false;
   private lastMessages = new Map<string, string>();
-  private nudgedSessions = new Set<string>();
+  private nudges = new Map<string, number>();
   private emptyRetries = new Map<string, number>();
   private handledTurns = new Map<string, number>();
   private warnedSessions = new Set<string>();
@@ -460,8 +464,23 @@ export class GraphHarness {
     return true;
   }
 
+  /**
+   * A session gets one completion nudge, and another (up to MAX_NUDGES) only when it
+   * made tool calls since the previous one: an agent that keeps working but stops
+   * early is nudged again, one that just replies is not.
+   */
+  private canNudge(sessionId: string, agent: AgentSnapshot, sessionFile: string | null | undefined): boolean {
+    const count = this.nudges.get(sessionId) ?? 0;
+    if (count === 0) return true;
+    if (count >= MAX_NUDGES) return false;
+    const calls = this.runner.toolCallsSinceNudge
+      ? this.runner.toolCallsSinceNudge(sessionFile, agent)
+      : toolCallsSinceLastUser(sessionFile);
+    return calls > 0;
+  }
+
   private async nudge(nodeId: string, sessionId: string, agent: AgentSnapshot, message: string): Promise<void> {
-    this.nudgedSessions.add(sessionId);
+    this.nudges.set(sessionId, (this.nudges.get(sessionId) ?? 0) + 1);
     this.handledTurns.set(sessionId, agent.turns);
     this.event("nudge", nodeId, { session: sessionId, message: firstLine(message, 200) });
     await this.runner.send(sessionId, message);
@@ -1147,17 +1166,22 @@ export class GraphHarness {
     if (!handoffContent) {
       missing.push("handoff file at `" + node.handoff_path + "` is missing or empty");
     }
+    // A review/integration node that finds nothing to change must not invent an edit to get a commit
+    const noCommitHint = verify.reason?.startsWith("no new commit")
+      ? "\n\nIf the task genuinely needs no code change, do not invent one: record that with " +
+        "`git commit --allow-empty -m \"<why no change was needed>\"` and say so in the handoff."
+      : "";
 
     if (missing.length > 0) {
       if (await this.maybeRetryEmptyStop(node.id, sessionId, agent, sessionFile)) {
         return;
       }
-      if (!this.nudgedSessions.has(sessionId)) {
+      if (this.canNudge(sessionId, agent, sessionFile)) {
         await this.nudge(
           node.id,
           sessionId,
           agent,
-          "Completion check failed — please fix before ending your turn:\n- " + missing.join("\n- "),
+          "Completion check failed — please fix before ending your turn:\n- " + missing.join("\n- ") + noCommitHint,
         );
         return;
       }
@@ -1198,7 +1222,7 @@ export class GraphHarness {
 
     if (missing.length > 0) {
       if (await this.maybeRetryEmptyStop(node.id, sessionId, agent, sessionFile)) return;
-      if (!this.nudgedSessions.has(sessionId)) {
+      if (this.canNudge(sessionId, agent, sessionFile)) {
         await this.nudge(
           node.id,
           sessionId,
@@ -1257,7 +1281,7 @@ export class GraphHarness {
       if (await this.maybeRetryEmptyStop(node.id, sessionId, agent, sessionFile)) {
         return;
       }
-      if (!this.nudgedSessions.has(sessionId)) {
+      if (this.canNudge(sessionId, agent, sessionFile)) {
         await this.nudge(
           node.id,
           sessionId,
