@@ -32,7 +32,7 @@ node plugins/pi/graph/cli.ts <graph-dir> <command> [args]
 | `show [node]` | Any | Prints the full graph snapshot or one node (with sessions) as JSON. |
 | `render [--mermaid]` | Any | Prints the ASCII layer topology or a Mermaid flowchart. |
 | `update-node <id> <file>` | Node `WAITING` | Patches task description, DoD, agents, or models on a waiting node. |
-| `remediate <id> <file> --class implementation [--human]` | Node `FAILED` (or `NEEDS_HUMAN` with `--human`) | Atomically inserts remediation node `R`, copies inputs, rewires downstream inputs from `<id>` to `R`, increments `rework_depth` (enforcing `max_rework_depth`; `--human` resets depth to `0`). |
+| `remediate <id> <file> --class implementation [--human]` | Node `FAILED` (or `NEEDS_HUMAN` with `--human`) | Atomically inserts remediation node `R` (the file may override agents and models, and set `validation_only` to only re-run the check), copies inputs, rewires downstream inputs from `<id>` to `R`, increments `rework_depth` (enforcing `max_rework_depth`; `--human` resets depth to `0`). |
 | `escalate <id> --class spec\|implementation --reason "<text>"` | Node `FAILED` | Marks node `NEEDS_HUMAN`, pausing only its downstream branch. |
 | `retry <id> [--work-model M] [--validator-model M]` | Node `FAILED` with `failure_phase = crash` | Returns the node to where it failed (`VALIDATING`, or `WAITING` keeping its committed work) with fresh respawn/provider budgets; no new node, no rework depth. |
 | `log [--tail N] [--node id] [--json]` | Any | Prints the harness event log (`events.jsonl`). |

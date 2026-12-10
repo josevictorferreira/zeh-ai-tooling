@@ -160,6 +160,8 @@ export interface RemediationSpec {
   validator_agent?: string;
   work_model?: string | null;
   validator_model?: string | null;
+  /** Re-run only the validator on the inputs (e.g. after the user changed the DoD); default false. */
+  validation_only?: boolean;
 }
 
 export interface NewSessionRecord {
@@ -790,7 +792,8 @@ export function remediate(
             existing.work_agent === workAgent &&
             existing.validator_agent === validatorAgent &&
             existing.work_model === workModel &&
-            existing.validator_model === validatorModel
+            existing.validator_model === validatorModel &&
+            existing.validation_only === (spec.validation_only === true)
           ) {
             return { node: existing, changed: false };
           }
@@ -829,8 +832,8 @@ export function remediate(
         `INSERT INTO nodes (
           id, input_node_ids, task_description, definition_of_done,
           work_agent, validator_agent, work_model, validator_model,
-          state, remediates, rework_depth, max_rework_depth, locks, research
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'WAITING', ?, ?, ?, ?, ?)`,
+          state, remediates, rework_depth, max_rework_depth, locks, research, validation_only
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'WAITING', ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         spec.id,
@@ -846,6 +849,7 @@ export function remediate(
         failed.max_rework_depth,
         JSON.stringify(failed.locks),
         failed.research ? 1 : 0,
+        spec.validation_only ? 1 : 0,
       );
 
     store.db

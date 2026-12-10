@@ -246,6 +246,14 @@ let
               # leaving the sentinel stale so the install loop never reinstalls them.
               "npm"
               "git"
+              # Runtime state of the subagents and graph extensions: the subagent task
+              # registry (and user agent overrides), and every graph node's git
+              # worktree. A rebuild during a graph run used to drop the registry, so
+              # the harness took a live validator for crashed and started a second one.
+              "subagents"
+              "graph"
+              # pi's per-project trust decisions.
+              "trust.json"
             ];
             postInstall = ''
               # Ensure the skills and prompts subdirectories exist

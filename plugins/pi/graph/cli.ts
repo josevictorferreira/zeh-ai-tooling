@@ -335,6 +335,7 @@ function main(): void {
             validator_agent: obj.validator_agent,
             work_model: obj.work_model,
             validator_model: obj.validator_model,
+            validation_only: obj.validation_only,
           };
         } else {
           const newId = strFlag(parsed.flags, "id");

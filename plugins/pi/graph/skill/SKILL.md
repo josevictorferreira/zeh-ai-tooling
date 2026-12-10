@@ -63,6 +63,9 @@ rewires downstream inputs from `failed-id` to `R`, increments `rework_depth`).
 - `--human` is also required to remediate a `NEEDS_HUMAN` node, and resets `rework_depth` to `0`.
 - The file takes `id`, `task_description`, `definition_of_done` and, optionally, `work_agent`,
   `validator_agent`, `work_model` and `validator_model`; each one left out is copied from the failed node.
+  It may also set `"validation_only": true` (default `false`, even when the failed node was validation-only):
+  use it when nothing needs fixing and only the check must run again, e.g. the user changed the DoD
+  after a spec failure. Leave it out when code has to change, so a builder runs first.
   Name the remediation after the original node, not the previous fix: `p3-fix1`, `p3-fix2`, not `p3-fix1-fix2`.
 
 ```sh

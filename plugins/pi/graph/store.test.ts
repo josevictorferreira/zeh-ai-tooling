@@ -415,3 +415,35 @@ test("applyGraph stores summary, allowed_side_effects, validation_only and locks
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("remediate creates a validation-only node only when the spec asks for one", () => {
+  withTempDir((dir) => {
+    const store = init(dir, { id: "0001-rem-vo", goal: "Remediation" });
+    try {
+      applyGraph(store, {
+        nodes: [
+          { id: "n0", task_description: "base", definition_of_done: "done" },
+          { id: "qa", input_node_ids: ["n0"], task_description: "qa", definition_of_done: "ok", validation_only: true, validator_agent: "web-qa" },
+          { id: "qb", input_node_ids: ["n0"], task_description: "qb", definition_of_done: "ok", validation_only: true, validator_agent: "web-qa" },
+        ],
+      });
+      patchMeta(store, { status: "RUNNING" });
+      transition(store, "n0", "WAITING", "WORKING");
+      transition(store, "n0", "WORKING", "VALIDATING");
+      transition(store, "n0", "VALIDATING", "DONE");
+      for (const id of ["qa", "qb"]) {
+        transition(store, id, "WAITING", "WORKING");
+        transition(store, id, "WORKING", "VALIDATING");
+        transition(store, id, "VALIDATING", "FAILED", { failure_phase: "validation", failure_reason: "x" });
+      }
+      const recheck = remediate(store, "qa", { id: "qa-fix1", task_description: "re-check", definition_of_done: "ok", validation_only: true });
+      assert.equal(recheck.validation_only, true);
+      // idempotent re-run with the same spec
+      assert.equal(remediate(store, "qa", { id: "qa-fix1", task_description: "re-check", definition_of_done: "ok", validation_only: true }).id, "qa-fix1");
+      const codeFix = remediate(store, "qb", { id: "qb-fix1", task_description: "fix the bug", definition_of_done: "ok" });
+      assert.equal(codeFix.validation_only, false);
+    } finally {
+      store.close();
+    }
+  });
+});

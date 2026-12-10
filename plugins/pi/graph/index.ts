@@ -18,7 +18,7 @@ import {
   sendToTask,
   tmuxName,
 } from "../subagents/api";
-import type { Exec } from "../subagents/tmux";
+import { killPane, type Exec } from "../subagents/tmux";
 import { registerTypes, resolveSkills, resolveType, type SubagentType } from "../subagents/types";
 import { checkGitRepo, checkDag, discoverAgentNames } from "./preflight.ts";
 import { formatEvent, readEvents } from "./events.ts";
@@ -281,6 +281,10 @@ function isPidAlive(pid: number): boolean {
 
 function makeSubagentRunner(exec: Exec, ctx: ExtensionContext): GraphRunner {
   const stateCwd = defaultStateCwd(ctx);
+  // Pane of every task this runner launched: closing must still kill it when the
+  // task record is gone (e.g. a home sync replaced ~/.pi/agent), or a respawn
+  // would run beside the old session in the same worktree.
+  const panes = new Map<string, string>();
   return {
     async launch(req) {
       const res = await launchTask(
@@ -298,6 +302,7 @@ function makeSubagentRunner(exec: Exec, ctx: ExtensionContext): GraphRunner {
           extensions: [EXT_ENTRY],
         },
       );
+      panes.set(res.record.id, res.paneId);
       return {
         taskId: res.record.id,
         model: res.record.model,
@@ -321,7 +326,10 @@ function makeSubagentRunner(exec: Exec, ctx: ExtensionContext): GraphRunner {
       await sendToTask({ exec, ctx }, taskId, message, { stateCwd, steer: opts?.steer });
     },
     async close(taskId) {
-      await closeTask({ exec, ctx }, taskId, { stateCwd });
+      const closed = await closeTask({ exec, ctx }, taskId, { stateCwd });
+      const pane = panes.get(taskId);
+      panes.delete(taskId);
+      if (closed.length === 0 && pane) await killPane(exec, pane);
     },
     async readUsage(sessionFile) {
       return readSessionUsage(sessionFile);
