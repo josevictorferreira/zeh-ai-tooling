@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { Type } from "typebox";
 import { closeTask, defaultStateCwd, launchTask, rootOf, sendToTask, tmuxName } from "./api";
 import { registerChild } from "./child";
+import { POOL_FULL } from "./pool.ts";
 import {
   isTerminal,
   listRoots,
@@ -74,9 +75,8 @@ function describe(t: TaskRecord): string {
 export default function (pi: ExtensionAPI) {
   const childTaskId = process.env.PI_SUBAGENT_TASK;
   const envRoot = process.env.PI_SUBAGENT_ROOT;
-  if (childTaskId && envRoot) registerChild(pi, childTaskId, envRoot);
-
   const exec: Exec = (command, args, options) => pi.exec(command, args, options);
+  if (childTaskId && envRoot) registerChild(pi, childTaskId, envRoot, exec);
   const mine = (ctx: ExtensionContext, tree: TaskRecord[]) =>
     tree.filter((t) => t.parentSessionId === ctx.sessionManager.getSessionId());
   const mineUnmanaged = (ctx: ExtensionContext, tree: TaskRecord[]) =>
@@ -201,7 +201,8 @@ export default function (pi: ExtensionAPI) {
     label: "Launch subagent",
     description:
       "Start a subagent: a separate interactive pi process in a tmux pane, in this working directory, with a " +
-      "type-specific prompt, model and tools. Returns immediately. Each time the subagent finishes a turn, " +
+      "type-specific prompt, model and tools. Returns immediately, unless every model is at its machine-wide subagent cap: " +
+      "then it waits for a slot (up to " + WAIT_DEFAULT_S / 60 + " min). Each time the subagent finishes a turn, " +
       "its final message is delivered to you as a `subagent-result` message, so do not poll for it. Types: " +
       Object.values(BUILTIN_TYPES).map(describeType).join("; ") + ". A subagent has only its type's tools: " +
       "do not ask an explorer, researcher or oracle to run commands.",
@@ -217,15 +218,19 @@ export default function (pi: ExtensionAPI) {
       prompt: Type.String({ minLength: 1, description: "The complete task for the subagent, self-contained." }),
       model: Type.Optional(Type.String({ minLength: 1, description: "\"provider/id\" for this launch only, replacing the type's model. Only when the user asks for a specific model." })),
     }),
-    async execute(_id, params, _signal, _onUpdate, ctx) {
+    async execute(_id, params, signal, _onUpdate, ctx) {
       let launched;
       try {
         launched = await launchTask(
           { exec, ctx },
-          { type: params.type, title: params.title, prompt: params.prompt, model: params.model },
+          {
+            type: params.type, title: params.title, prompt: params.prompt, model: params.model,
+            waitForSlotMs: WAIT_DEFAULT_S * 1000, signal,
+          },
         );
       } catch (err) {
-        return fail((err as Error).message);
+        const full = (err as { code?: string }).code === POOL_FULL;
+        return fail((err as Error).message + (full ? "; close subagents you no longer need (subagent_close) or retry later" : ""));
       }
       startPoller(ctx);
       const { record, paneId, tmuxSession, type } = launched;

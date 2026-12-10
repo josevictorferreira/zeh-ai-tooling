@@ -18,7 +18,8 @@ import {
   sendToTask,
   tmuxName,
 } from "../subagents/api";
-import { killPane, type Exec } from "../subagents/tmux";
+import { killPane, livePanes, type Exec } from "../subagents/tmux";
+import { chooseModel, countOpenByModel, readPool } from "../subagents/pool.ts";
 import { registerTypes, resolveSkills, resolveType, type SubagentType } from "../subagents/types";
 import { checkGitRepo, checkDag, discoverAgentNames } from "./preflight.ts";
 import { formatEvent, readEvents } from "./events.ts";
@@ -334,7 +335,12 @@ function makeSubagentRunner(exec: Exec, ctx: ExtensionContext): GraphRunner {
     async readUsage(sessionFile) {
       return readSessionUsage(sessionFile);
     },
-    async fallbackModel(agentType) {
+    async fallbackModel(agentType, failedModel) {
+      // with a `subagents.models` list: the first other listed model with a free slot
+      const pool = await readPool();
+      if (pool.length > 0) {
+        return chooseModel(undefined, pool, await countOpenByModel(await livePanes(exec)), failedModel ?? undefined);
+      }
       try {
         return (await resolveType(agentType)).fallbackModel;
       } catch {

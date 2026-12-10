@@ -1,5 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { chooseModel, countOpenByModel, readPool } from "./pool.ts";
 import { readInboxFrom, readTask, updateTask, writeResult } from "./state.ts";
+import { livePanes, type Exec } from "./tmux.ts";
 
 // Child role: active only inside a subagent process (PI_SUBAGENT_TASK set).
 // Talks to the launcher exclusively through the task files: status and the
@@ -54,7 +56,7 @@ function lastAssistantMessage(ctx: ExtensionContext): { text: string; stopReason
   return undefined;
 }
 
-export function registerChild(pi: ExtensionAPI, taskId: string, rootSessionId: string): void {
+export function registerChild(pi: ExtensionAPI, taskId: string, rootSessionId: string, exec: Exec): void {
   let current: ExtensionContext | undefined;
   let inboxOffset = 0;
   let inboxTimer: ReturnType<typeof setInterval> | undefined;
@@ -83,15 +85,23 @@ export function registerChild(pi: ExtensionAPI, taskId: string, rootSessionId: s
     }
   }
 
+  /** With a `subagents.models` list, the first other listed model with a free slot; else the type's fallback. */
+  async function fallbackFor(current: string | undefined, typeFallback: string | undefined): Promise<string | undefined> {
+    const pool = await readPool();
+    if (pool.length === 0) return typeFallback;
+    return chooseModel(undefined, pool, await countOpenByModel(await livePanes(exec)), current);
+  }
+
   /**
-   * Recover from a provider error: switch once to the type's fallback model,
-   * otherwise retry the same model after RETRY_DELAY_MS, up to MAX_RETRIES
-   * errors in a row. True when a retry was started.
+   * Recover from a provider error: switch once to a fallback model (see
+   * fallbackFor), otherwise retry the same model after RETRY_DELAY_MS, up to
+   * MAX_RETRIES errors in a row. True when a retry was started.
    */
   async function tryFallback(ctx: ExtensionContext, errorMessage: string | undefined): Promise<boolean> {
     const record = await readTask(stateCwd(ctx), rootSessionId, taskId);
     if (!record) return false;
-    if (!record.fallbackModel || record.fellBack) {
+    const fallbackModel = record.fellBack ? undefined : await fallbackFor(record.model, record.fallbackModel);
+    if (!fallbackModel) {
       if (trailingErrors(ctx.sessionManager.getBranch()) > MAX_RETRIES) return false;
       await patch(ctx, { retried: true, status: "running" });
       setTimeout(() => {
@@ -102,17 +112,17 @@ export function registerChild(pi: ExtensionAPI, taskId: string, rootSessionId: s
       }, RETRY_DELAY_MS);
       return true;
     }
-    const slash = record.fallbackModel.indexOf("/");
+    const slash = fallbackModel.indexOf("/");
     const model = slash > 0
-      ? ctx.modelRegistry.find(record.fallbackModel.slice(0, slash), record.fallbackModel.slice(slash + 1))
+      ? ctx.modelRegistry.find(fallbackModel.slice(0, slash), fallbackModel.slice(slash + 1))
       : undefined;
     if (!model) {
       await writeResult(stateCwd(ctx), rootSessionId, taskId,
-        "[provider error] " + (errorMessage ?? "unknown error") + "\n\nfallback model " + record.fallbackModel + " not found; no retry.");
+        "[provider error] " + (errorMessage ?? "unknown error") + "\n\nfallback model " + fallbackModel + " not found; no retry.");
       return false;
     }
     if (!(await pi.setModel(model))) return false;
-    await patch(ctx, { fellBack: true, model: record.fallbackModel, status: "running" });
+    await patch(ctx, { fellBack: true, model: fallbackModel, status: "running" });
     await pi.sendUserMessage(
       "The previous attempt failed with a provider error (" + (errorMessage ?? "unknown error") +
         "). The model was switched; continue the task.",

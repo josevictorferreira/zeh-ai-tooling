@@ -67,11 +67,30 @@ Prefer `rg` over `grep`. Always finish with a "Next steps" section.
 
 The child's system prompt is a fixed base ("you are a subagent of type X launched by another agent; your final message each turn is delivered verbatim to it…") + its tool allowlist, when the type has one, with an instruction to report what those tools could not do + type prompt + override body, passed through `--append-system-prompt <file>`.
 
+## Model caps
+
+`subagents.models` in `~/.pi/agent/settings.json` (nix: `zeh.ai.harnesses.pi.subagentModels`) caps how many subagents may use each model at once:
+
+```json
+{ "subagents": { "models": [
+  { "model": "velox/radagast", "max": 2 },
+  { "model": "velox/glm-5-4", "max": 3 },
+  { "model": "velox/deepseek-v4-flash", "max": 2 }
+] } }
+```
+
+- A slot is held by every open subagent on the machine (any repo, any root session, graph nodes included) whose pane is alive, idle ones too; a record without a pane yet counts for 2 minutes.
+- A launch uses its own model (the `model` parameter, a graph node's model, or the type's) when that model is unlisted or has a free slot; otherwise the first listed model with a free slot.
+- When every listed model is full, `subagent_launch` waits for a slot (up to 10 min, then fails telling the launcher to close subagents it no longer needs); the graph harness keeps the node and retries every 15 s.
+- Choosing a model and writing the task record happen under one lock per Pi process, so parallel launches respect the caps; two Pi processes launching in the same instant can still overshoot by one.
+- No list (or an empty one) means no caps.
+
 ## Fallback model and retry
 
 Pi's own retry (`retry.*` in settings) runs first; `agent_settled` reports an error only after it gave up. The child then recovers:
 
-- With `fallbackModel` on the type, the first error makes it switch itself (`pi.setModel`), record `fellBack`, and send itself "the model was switched; continue the task".
+- With a `subagents.models` list, the fallback is the first other listed model with a free slot (the type's `fallbackModel` is ignored); with none free, it retries the same model as below.
+- With `fallbackModel` on the type (and no list), the first error makes it switch itself (`pi.setModel`), record `fellBack`, and send itself "the model was switched; continue the task".
 - Without one, or once it has switched, it waits 30 s, records `retried`, and sends itself "retrying on the same model; continue the task". It does so for up to 5 errors in a row; any request that succeeds starts the count over, so a long task survives an upstream that fails now and then (503, connection resets, an intermittent 404).
 
 The pane and partial work are kept. The error after the last retry is handed back to the parent like any result, tagged `[fell back to …]` or `[retried]`.

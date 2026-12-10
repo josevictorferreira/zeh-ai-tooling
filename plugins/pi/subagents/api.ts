@@ -20,6 +20,7 @@ import {
 } from "./state";
 import { killPane, livePanes, paneSession, serverEnvironment, shellQuote, spawnPane, type Exec } from "./tmux";
 import { buildSystemPrompt, resolveSkills, resolveType, type SubagentType } from "./types";
+import { chooseModel, countOpenByModel, POOL_FULL, readPool } from "./pool.ts";
 
 // Programmatic API shared by the subagents tools and sibling extensions (e.g.
 // graph). Mutable coordination state (launch serialisation chain and per-type
@@ -33,6 +34,8 @@ const NOT_FORWARDED = /^(PI_SUBAGENT_.*|TMUX|TMUX_PANE|TERM|TERM_PROGRAM|TERM_PR
 
 const SPAWN_KEY = Symbol.for("my-pi-agent-plugins.subagents.spawning");
 const LAUNCH_COUNT_KEY = Symbol.for("my-pi-agent-plugins.subagents.launchCount");
+const POOL_PICK_KEY = Symbol.for("my-pi-agent-plugins.subagents.poolPick");
+const POOL_POLL_MS = 5000;
 
 type GlobalStore = Record<symbol, unknown>;
 
@@ -49,6 +52,23 @@ function enqueueSpawn<T>(fn: () => Promise<T>): Promise<T> {
   const next = prev.then(fn);
   g[SPAWN_KEY] = next.catch(() => undefined);
   return next;
+}
+
+/** Serialize model choice + record write across extensions in this process, so caps hold for parallel launches. */
+function enqueuePoolPick<T>(fn: () => Promise<T>): Promise<T> {
+  const g = globalThis as unknown as GlobalStore;
+  const prev = (g[POOL_PICK_KEY] as Promise<unknown> | undefined) ?? Promise.resolve();
+  const next = prev.then(fn);
+  g[POOL_PICK_KEY] = next.catch(() => undefined);
+  return next;
+}
+
+function assertKnownModel(ctx: ExtensionContext, model: string | undefined): void {
+  if (!model) return;
+  const slash = model.indexOf("/");
+  if (slash <= 0 || !ctx.modelRegistry.find(model.slice(0, slash), model.slice(slash + 1))) {
+    throw new Error("unknown model \"" + model + "\"; expected \"provider/id\" of a configured model");
+  }
 }
 
 export interface SubagentDeps {
@@ -73,6 +93,12 @@ export interface LaunchOptions {
   managed?: boolean;
   /** Extra extension entry paths to pass with `-e` when running outside Pi's discovery dirs. */
   extensions?: string[];
+  /**
+   * How long to wait for a free model slot when every model in `subagents.models`
+   * is at its cap; 0 (default) throws an error with `code: POOL_FULL` at once.
+   */
+  waitForSlotMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface LaunchResult {
@@ -181,20 +207,14 @@ export async function launchTask(deps: SubagentDeps, opts: LaunchOptions): Promi
   const root = rootOf(ctx);
   const id = newTaskId();
   const now = new Date().toISOString();
-  let model = opts.model;
-  if (!model && type.models) {
+  let preferred = opts.model;
+  if (!preferred && type.models) {
     const counts = sharedLaunchCount();
     const n = counts.get(type.name) ?? 0;
     counts.set(type.name, n + 1);
-    model = type.models[n % type.models.length];
+    preferred = type.models[n % type.models.length];
   }
-  if (model) {
-    const slash = model.indexOf("/");
-    if (slash <= 0 || !ctx.modelRegistry.find(model.slice(0, slash), model.slice(slash + 1))) {
-      throw new Error("unknown model \"" + model + "\"; expected \"provider/id\" of a configured model");
-    }
-  }
-  model ??= ctx.model ? ctx.model.provider + "/" + ctx.model.id : undefined;
+  preferred ??= ctx.model ? ctx.model.provider + "/" + ctx.model.id : undefined;
   const record: TaskRecord = {
     id,
     parentSessionId: ctx.sessionManager.getSessionId(),
@@ -202,7 +222,7 @@ export async function launchTask(deps: SubagentDeps, opts: LaunchOptions): Promi
     type: type.name,
     title: opts.title,
     prompt: opts.prompt,
-    model,
+    model: preferred,
     fallbackModel: type.fallbackModel,
     status: "starting",
     turns: 0,
@@ -210,15 +230,39 @@ export async function launchTask(deps: SubagentDeps, opts: LaunchOptions): Promi
     createdAt: now,
     updatedAt: now,
   };
-  let systemFile: string;
-  let promptFile: string;
-  try {
-    systemFile = await writeSystemPrompt(stateCwd, root, id, buildSystemPrompt(type));
-    promptFile = await writePrompt(stateCwd, root, id, opts.prompt);
-    await writeTask(stateCwd, record);
-  } catch (err) {
-    throw new Error("cannot write task files: " + (err as Error).message);
+  const pool = await readPool();
+  const deadline = Date.now() + (opts.waitForSlotMs ?? 0);
+  let files: { systemFile: string; promptFile: string } | undefined;
+  for (;;) {
+    // choosing and writing the record under one lock: parallel launches count each other
+    files = await enqueuePoolPick(async () => {
+      const model = pool.length > 0
+        ? chooseModel(preferred, pool, await countOpenByModel(await livePanes(exec)))
+        : preferred;
+      if (pool.length > 0 && !model) return undefined;
+      assertKnownModel(ctx, model);
+      record.model = model;
+      record.createdAt = record.updatedAt = new Date().toISOString();
+      try {
+        const systemFile = await writeSystemPrompt(stateCwd, root, id, buildSystemPrompt(type));
+        const promptFile = await writePrompt(stateCwd, root, id, opts.prompt);
+        await writeTask(stateCwd, record);
+        return { systemFile, promptFile };
+      } catch (err) {
+        throw new Error("cannot write task files: " + (err as Error).message);
+      }
+    });
+    if (files) break;
+    if (Date.now() >= deadline || opts.signal?.aborted) {
+      throw Object.assign(
+        new Error("every subagent model is at its cap (" + pool.map((e) => e.model + " " + e.max).join(", ") + ")"),
+        { code: POOL_FULL },
+      );
+    }
+    await new Promise((r) => setTimeout(r, Math.min(POOL_POLL_MS, deadline - Date.now())));
   }
+  const { systemFile, promptFile } = files;
+  const model = record.model;
 
   const argv = [
     piBin, "--session-id", id, "-n", type.name + ": " + opts.title,

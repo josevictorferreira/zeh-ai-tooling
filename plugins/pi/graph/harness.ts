@@ -69,6 +69,8 @@ const MAX_RESPAWNS = 2;
 const MAX_EMPTY_RETRIES = 2;
 /** Completion nudges per session; every nudge after the first needs tool calls since the previous one. */
 const MAX_NUDGES = 3;
+/** Recheck interval for a launch deferred because every subagent model was at its cap. */
+const POOL_RETRY_MS = 15_000;
 /** Share of a session's time budget after which it is told to wrap up. */
 const WARN_FRACTION = 0.8;
 /** Wait before each relaunch after a provider error; its length is the retry limit. */
@@ -109,8 +111,10 @@ export interface GraphRunner {
   /** Tool calls made since the latest user message (a nudge); defaults to reading the session file. */
   toolCallsSinceNudge?(sessionFile: string | null | undefined, agent: AgentSnapshot): number;
   /** The agent type's `fallbackModel`, used for relaunches after a provider error. */
-  fallbackModel?(agentType: string): Promise<string | undefined>;
+  fallbackModel?(agentType: string, failedModel?: string | null): Promise<string | undefined>;
 }
+
+type LaunchRoleOptions = { failedInputId?: string; conflicts?: string[]; interrupted?: boolean };
 
 export interface HarnessCallbacks {
   onSnapshot?(snap: GraphSnapshot): void;
@@ -179,6 +183,8 @@ export class GraphHarness {
   private stopped = false;
   private lastMessages = new Map<string, string>();
   private nudges = new Map<string, number>();
+  /** Launches waiting for a model slot, replayed with the same arguments. */
+  private deferredLaunches = new Map<string, { role: SessionRole; opts?: LaunchRoleOptions }>();
   private emptyRetries = new Map<string, number>();
   private handledTurns = new Map<string, number>();
   private warnedSessions = new Set<string>();
@@ -587,7 +593,7 @@ export class GraphHarness {
     node: NodeRecord,
     snap: GraphSnapshot,
     role: SessionRole,
-    opts?: { failedInputId?: string; conflicts?: string[]; interrupted?: boolean },
+    opts?: LaunchRoleOptions,
   ): Promise<void> {
     const wt = node.worktree_path!;
     const upstreamHandoffs = this.collectUpstreamHandoffs(node, snap);
@@ -693,6 +699,18 @@ export class GraphHarness {
         env,
       });
     } catch (err) {
+      if ((err as { code?: string }).code === "MODEL_POOL_FULL") {
+        // every model is at its machine-wide cap: keep the node and try again on a later tick
+        if (previousMessage) this.interruptNotes.set(node.id, previousMessage);
+        if (!this.deferredLaunches.has(node.id)) this.event("pool-wait", node.id, { role, reason: errorText(err) });
+        this.deferredLaunches.set(node.id, { role, opts });
+        patchNode(this.store, node.id, {
+          active_session_id: null,
+          retry_after: new Date(this.now() + POOL_RETRY_MS).toISOString(),
+        });
+        return;
+      }
+      this.deferredLaunches.delete(node.id);
       // no pane to wait for: fail the node rather than reject the step (which would crash pi)
       const state = role === "validation" ? "VALIDATING" : "WORKING";
       await this.failNode(node, state, "crash", "launch failed: " + errorText(err), {
@@ -701,6 +719,7 @@ export class GraphHarness {
       return;
     }
 
+    this.deferredLaunches.delete(node.id);
     this.handledTurns.set(launched.taskId, 0);
     insertSession(this.store, {
       id: launched.taskId,
@@ -912,7 +931,7 @@ export class GraphHarness {
         const delay = PROVIDER_BACKOFF_MS[node.provider_errors];
         const key = this.modelKey(node.id, role);
         const agentType = role === "validation" ? node.validator_agent : node.work_agent;
-        const fallback = await this.runner.fallbackModel?.(agentType);
+        const fallback = await this.runner.fallbackModel?.(agentType, opts.model);
         if (fallback) {
           if (opts.model === fallback) this.nextModel.delete(key);
           else this.nextModel.set(key, fallback);
@@ -976,6 +995,12 @@ export class GraphHarness {
     // No session: backoff wait, or recovery (crash mid-transition, restart, provider retry)
     if (!node.active_session_id) {
       if (node.retry_after && this.now() < Date.parse(node.retry_after)) return false;
+      const deferred = this.deferredLaunches.get(node.id);
+      if (deferred && node.worktree_path && existsSync(node.worktree_path)) {
+        await this.launchRole(node, snap, deferred.role, deferred.opts);
+        return true;
+      }
+      this.deferredLaunches.delete(node.id);
       await this.recoverNode(node, snap);
       return true;
     }

@@ -113,6 +113,8 @@ let
         prompts = [ "prompts" ];
         defaultProvider = "velox";
         defaultModel = "glm-5-4";
+        # Read by the subagents extension (plugins/pi/subagents/pool.ts).
+        subagents.models = cfg.subagentModels;
       }
       // cfg.settings;
     in
@@ -160,6 +162,36 @@ let
           inherit (json) type;
           default = { };
           description = "Pi settings.json contents.";
+        };
+
+        subagentModels = lib.mkOption {
+          type = lib.types.listOf (
+            lib.types.submodule {
+              options = {
+                model = lib.mkOption {
+                  type = lib.types.strMatching "[^/]+/.+";
+                  description = "Model as `provider/id`.";
+                };
+                max = lib.mkOption {
+                  type = lib.types.ints.positive;
+                  description = "Most subagents that may use this model at once, machine-wide.";
+                };
+              };
+            }
+          );
+          default = [
+            { model = "velox/radagast"; max = 2; }
+            { model = "velox/glm-5-4"; max = 3; }
+            { model = "velox/deepseek-v4-flash"; max = 2; }
+          ];
+          description = ''
+            Caps on concurrent subagents (subagents and graph extensions) per model,
+            counting every open subagent on the machine. A launch uses its own model
+            (explicit or the agent type's) while it has a free slot, else the first
+            model of this list that has one, and waits when all are full. On a
+            provider error a subagent switches to the first other listed model with a
+            free slot. Models not listed are uncapped; an empty list disables caps.
+          '';
         };
 
         models = lib.mkOption {

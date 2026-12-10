@@ -95,7 +95,14 @@ class FakeRunner implements GraphRunner {
     this.onNudge = onNudge;
   }
 
+  /** Launches still to refuse as if every subagent model were at its cap. */
+  poolFull = 0;
+
   async launch(req: LaunchAgentRequest): Promise<{ taskId: string; model?: string; sessionFile?: string }> {
+    if (this.poolFull > 0) {
+      this.poolFull--;
+      throw Object.assign(new Error("every subagent model is at its cap"), { code: "MODEL_POOL_FULL" });
+    }
     const taskId = "t-" + ++globalTaskSeq;
     this.launched.push(req);
     const task: FakeTask = {
@@ -1038,6 +1045,43 @@ test("a work node with nothing to change is told to make an empty commit, not in
     );
     const harness = new GraphHarness({ repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner });
     await runUntil(harness, () => load(harness.store).meta.status === "DONE");
+    harness.close();
+  } finally {
+    rmSync(join(repoDir, ".."), { recursive: true, force: true });
+  }
+});
+
+test("a launch refused because every model is at its cap waits and retries instead of failing the node", async () => {
+  const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
+  try {
+    setupGraph(graphDir, baseSha, [{ id: "n1", task_description: "Work", definition_of_done: "ok" }]);
+    let now = Date.parse("2026-01-01T00:00:00Z");
+    const runner = new FakeRunner((_id, req, task) => {
+      if (req.title === "work:n1") finishWork(req, task, "x.txt");
+      else {
+        writeVerdict(req, "pass");
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      }
+    });
+    runner.poolFull = 2;
+    const harness = new GraphHarness({ repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner, now: () => now });
+    await harness.step(); // first launch refused
+    let node = load(harness.store).nodes[0];
+    assert.equal(node.state, "WORKING");
+    assert.equal(node.active_session_id, null);
+    await harness.step();
+    assert.equal(runner.launched.length, 0, "no relaunch before the recheck interval");
+    now += 16_000;
+    await harness.step(); // refused again
+    now += 16_000;
+    await harness.step(); // launched
+    assert.equal(runner.launched.length, 1);
+    await runUntil(harness, () => load(harness.store).meta.status === "DONE");
+    node = load(harness.store).nodes[0];
+    assert.equal(node.respawns, 0);
+    assert.equal(node.provider_errors, 0);
+    const waits = readFileSync(join(graphDir, "events.jsonl"), "utf8").split("\n").filter((l) => l.includes('"pool-wait"'));
+    assert.equal(waits.length, 1, "logged once per wait");
     harness.close();
   } finally {
     rmSync(join(repoDir, ".."), { recursive: true, force: true });
