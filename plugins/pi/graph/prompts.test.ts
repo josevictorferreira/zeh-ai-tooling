@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   buildKickoffPrompt,
   buildMergePrompt,
+  buildMergeReview,
   buildReplannerPrompt,
   buildTimeWarning,
   buildValidationPrompt,
@@ -269,7 +270,7 @@ test("kickoff with a supplied plan skips brainstorming; time warning names the h
   assert.match(buildTimeWarning({ role: "validation", minutesLeft: 1, verdictPath: "/v.json" }), /1 minute .*\/v\.json/s);
 });
 
-test("replanner prompt for a crash offers retry and for a blocked node asks for a human", () => {
+test("replanner prompt for a crash offers retry and for a blocked node has the planner decide", () => {
   const crash = buildReplannerPrompt({
     graphDir: "/g", cliPath: "/c.ts", nodeBin: "node",
     node: makeNode({ state: "FAILED", failure_phase: "crash", failure_reason: "provider error: 404", commit_sha: "abc", start_sha: "s", failed_from: "WORKING" }),
@@ -287,6 +288,33 @@ test("replanner prompt for a crash offers retry and for a blocked node asks for 
   });
   assert.match(blocked, /realm i18n disabled/);
   assert.match(blocked, /--human/);
+
+  const failedBlocked = makeNode({ state: "FAILED", failure_phase: "blocked", failure_reason: "example contradicts formula" });
+  const own = buildReplannerPrompt({ graphDir: "/g", cliPath: "/c.ts", nodeBin: "node", node: failedBlocked, downstreamNodes: [], atDepthLimit: false });
+  assert.match(own, /example contradicts formula/);
+  assert.match(own, /Settle it yourself unless/);
+  assert.match(own, /remediate .* --class spec --decision/);
+  assert.match(own, /escalate .* --class spec/);
+  assert.doesNotMatch(own, /--human/);
+  const atLimit = buildReplannerPrompt({ graphDir: "/g", cliPath: "/c.ts", nodeBin: "node", node: failedBlocked, downstreamNodes: [], atDepthLimit: true });
+  assert.match(atLimit, /Only escalation is permitted/);
+  assert.doesNotMatch(atLimit, /--decision/);
+});
+
+test("merge review lists decisions, accepted nodes and the plan's Review at Merge section", () => {
+  assert.equal(buildMergeReview([{ ts: "t", type: "launch", node: "a" }], "## Goal\nx\n"), "");
+  const review = buildMergeReview(
+    [
+      { ts: "t", type: "decision", node: "a", decision: "SIGTERM handling moves to the worker's node" },
+      { ts: "t", type: "accepted", node: "b", reason: "user: covered by the upload test" },
+    ],
+    "## Goal\nx\n\n## Review at Merge\n- caption wording reads naturally\n\n## Definition of Done\n- tests pass\n",
+  );
+  assert.match(review, /`a`: SIGTERM handling moves/);
+  assert.match(review, /`b`: user: covered/);
+  assert.match(review, /caption wording reads naturally/);
+  assert.doesNotMatch(review, /tests pass/);
+  assert.match(buildMergeReview([], "## Review at Merge\n- last section\n"), /last section/);
 });
 
 test("buildKickoffPrompt offers the previous graph's settings and starts from referenced docs", () => {

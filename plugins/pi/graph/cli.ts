@@ -312,6 +312,14 @@ function main(): void {
         assertAgentKnown("work_agent", patch.work_agent, known);
         assertAgentKnown("validator_agent", patch.validator_agent, known);
 
+        // Once the graph runs, a changed Definition of Done is a decision the user reviews at /graph-merge.
+        const dodChanged = patch.definition_of_done !== undefined && patch.definition_of_done !== existing.definition_of_done;
+        const decision = strFlag(parsed.flags, "decision");
+        if (dodChanged && load(store).meta.status !== "PLANNING") {
+          if (!decision?.trim()) die("changing definition_of_done on a started graph requires --decision <what changed and why>");
+          appendEvent(graphDir, { ts: new Date().toISOString(), type: "decision", node: nodeId, decision, dod_changed: true });
+        }
+
         patchNode(store, nodeId, patch);
         const updated = loadNode(store, nodeId);
         process.stdout.write(JSON.stringify(updated, null, 2) + "\n");
@@ -374,11 +382,20 @@ function main(): void {
           die("--class must be 'implementation' or 'spec'");
         }
         const human = parsed.flags.human === true;
+        // A blocker or spec failure settled without the user goes on record for /graph-merge.
+        const decision = strFlag(parsed.flags, "decision");
+        const ownCall = !human && (failureClass === "spec" || loadNode(store, failedId)?.failure_phase === "blocked");
+        if (ownCall && !decision?.trim()) {
+          die("remediating a blocked node or a spec failure without --human requires --decision <what you decided and why>");
+        }
 
         remediate(store, failedId, spec, {
           failureClass: failureClass ?? "implementation",
           human,
         });
+        if (decision?.trim()) {
+          appendEvent(graphDir, { ts: new Date().toISOString(), type: "decision", node: failedId, decision, remediation: spec.id });
+        }
         process.stdout.write(renderAscii(load(store)) + "\n");
         break;
       }

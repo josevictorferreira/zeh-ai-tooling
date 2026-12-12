@@ -906,7 +906,7 @@ test("unverified criteria fail the node after the one continuation, and a real f
   }
 });
 
-test("blocked.md moves the node to NEEDS_HUMAN without validation and notifies the planner", async () => {
+test("blocked.md fails the node without validation and hands the decision to the planner", async () => {
   const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
   try {
     setupGraph(graphDir, baseSha, [
@@ -930,14 +930,15 @@ test("blocked.md moves the node to NEEDS_HUMAN without validation and notifies t
     });
     for (let i = 0; i < 4; i++) await harness.step();
     const a = load(harness.store).nodes.find((n) => n.id === "a")!;
-    assert.equal(a.state, "NEEDS_HUMAN");
+    assert.equal(a.state, "FAILED");
     assert.equal(a.failure_phase, "blocked");
     assert.match(a.failure_reason ?? "", /internationalizationEnabled/);
     assert.equal(prompts.length, 1);
     assert.match(prompts[0], /Blocked/);
-    assert.match(prompts[0], /--human/);
-    assert.equal(stalls.length, 1);
-    assert.match(stalls[0], /`a` — NEEDS_HUMAN \(blocked\)\nReported above\./);
+    assert.match(prompts[0], /remediate a .* --class spec --decision/);
+    assert.match(prompts[0], /escalate a /);
+    // the planner was just asked to settle it, so the user is not told the graph is stalled
+    assert.equal(stalls.length, 0);
     harness.close();
 
     // a restarted harness sends no failure report again, so the stall report carries the reason
@@ -947,9 +948,9 @@ test("blocked.md moves the node to NEEDS_HUMAN without validation and notifies t
     });
     for (let i = 0; i < 2; i++) await h2.step();
     assert.equal(prompts.length, 1);
-    assert.equal(stalls.length, 2);
-    assert.match(stalls[1], /internationalizationEnabled/);
-    assert.match(stalls[1], /remediate a .* --human/);
+    assert.equal(stalls.length, 1);
+    assert.match(stalls[0], /`a` — FAILED \(blocked\)/);
+    assert.match(stalls[0], /internationalizationEnabled/);
     h2.close();
   } finally {
     rmSync(join(repoDir, ".."), { recursive: true, force: true });
@@ -978,7 +979,7 @@ test("accepting a blocked node lets its dependents build on its commit and the g
       }
     });
     const harness = new GraphHarness({ repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner });
-    await runUntil(harness, () => load(harness.store).nodes[0].state === "NEEDS_HUMAN");
+    await runUntil(harness, () => load(harness.store).nodes[0].state === "FAILED");
     acceptNode(harness.store, "a");
     await runUntil(harness, () => load(harness.store).meta.status === "DONE");
     harness.close();

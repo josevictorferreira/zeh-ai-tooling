@@ -50,7 +50,9 @@ node /path/to/graph/cli.ts .agents/graphs/0001-auth render --mermaid
 
 ### `update-node <id> <file>` (allowed only when node is `WAITING`)
 Patches `task_description`, `definition_of_done`, `work_agent`, `validator_agent`,
-`work_model`, or `validator_model` on a `WAITING` node.
+`work_model`, or `validator_model` on a `WAITING` node. Once the graph has started, a changed
+`definition_of_done` needs `--decision "<what changed and why>"`; it is logged and shown to the
+user before `/graph-merge`.
 
 ```sh
 node /path/to/graph/cli.ts .agents/graphs/0001-auth update-node api-auth patch.json
@@ -61,6 +63,9 @@ Atomically inserts a remediation node `R` (`remediates = failed-id`, copies `inp
 rewires downstream inputs from `failed-id` to `R`, increments `rework_depth`).
 - Refused when `rework_depth >= max_rework_depth` unless `--human` is passed (after consulting the user).
 - `--human` is also required to remediate a `NEEDS_HUMAN` node, and resets `rework_depth` to `0`.
+- `--decision "<text>"` is required, unless `--human` is passed, when the failed node is a builder
+  blocker (phase `blocked`) or `--class spec` is given: you are settling a plan question without the
+  user, so say what you decided and why. It is logged and shown to the user before `/graph-merge`.
 - The file takes `id`, `task_description`, `definition_of_done` and, optionally, `work_agent`,
   `validator_agent`, `work_model` and `validator_model`; each one left out is copied from the failed node.
   It may also set `"validation_only": true` (default `false`, even when the failed node was validation-only):
@@ -180,7 +185,7 @@ reasons, merges, cleanups, failures. Read it before digging through child sessio
 2. **Parallelize independent tracks.** Split independent modules/layers into parallel branches that touch disjoint files to minimize merge conflicts.
 3. **Always finish with a single integration sink.** When parallel branches converge, add a final sink node whose `input_node_ids` list all converging branches and whose `definition_of_done` explicitly verifies every item in `plan.md`'s Definition of Done. Multi-input nodes may complete without creating an extra commit if the merged tree already passes every DoD check. A node has ONE validator: if the end of the graph needs both a code review and device/browser/API QA, make the sink a `reviewer` node and add a `validation_only` QA node after it (or the other way round) — never ask one validator for both.
 4. **Make every `definition_of_done` concrete and executable — and verify baseline commands first.** Avoid vague criteria like "works well" or "clean code". Before baking any test, lint, or typecheck command into a node's DoD, run that exact command once on `HEAD` during planning: if unrelated pre-existing tests fail on `base_sha`, scope the DoD command (e.g. `-k ...` or specific test paths) or document the exact baseline exclusion so builders and validators don't burn turns investigating pre-existing failures.
-5. **Never put graph topology in `plan.md`.** `plan.md` holds WHAT is built and HOW it is accepted (`Goal`, `Scope`, `Decisions`, `Definition of Done`). Topology, agents, and models belong ONLY in `graph.draft.json`.
+5. **Never put graph topology in `plan.md`.** `plan.md` holds WHAT is built and HOW it is accepted (`Goal`, `Scope`, `Decisions`, `Definition of Done`, and `Review at Merge` when needed). Topology, agents, and models belong ONLY in `graph.draft.json`.
 6. **Builder DoD items are headless; live QA belongs to a QA validator.** Items a builder must satisfy are checks it can run in its worktree: typecheck, tests, lint, build. Device, browser and live-service checks ("on the emulator", "in a browser", "against the live realm") and screenshots or other captured evidence go in the DoD of a node whose `validator_agent` is `mobile-qa`, `web-qa` or `api-qa`. Builders that do live QA spend most of their time fighting the environment, and the validator repeats it anyway. `apply` and `validate` print a `note:` when a DoD looks like this.
 7. **Research before building only when it changes how a node is built.** If the answer could change the DAG's shape (which nodes exist, what they touch), research during planning yourself — you may launch a `researcher` or `explorer` subagent — before writing the draft. If it only informs how one node is implemented (an SDK's retry behavior, a library's current API, where all callers of X live), add a `research: true` node as that node's input, so the research runs in parallel with other work. Do not add research nodes for things a builder finds by reading the code it changes.
 8. **Size a node to fit in about half of `node_timeout_min`.** A node that fails loses its whole session, and a list-shaped node ("fix every row in triage.md") has no known size when you plan it. Split a list you can see into groups of related items, one node each; cap a list produced inside the graph ("RED rows only", "at most 8 rows, the rest listed in handoff.md") and fix the rest in a follow-up graph. `apply` and `validate` print a `note:` for a task that works through every item of a file.
@@ -198,6 +203,17 @@ Most stalled graphs stall on a defect in the plan, not in the code. Before telli
 6. **Is every live check owned by a QA validator and sized to its time box?** A validator that must load multi-gigabyte images or rebuild from scratch will run out of time; say in the task what is already built and may be reused.
 
 For a graph of more than a few nodes, hand the draft and `plan.md` to an `oracle` subagent with these six questions and resolve what it reports before the user sees the topology.
+
+### Standing decisions
+
+A running graph should not stop to ask what could have been asked before it started. After the checklist, ask the user in ONE message whichever of these the plan leaves open, and write the answers under `## Decisions` in `plan.md` (every node and every later blocker is settled from them):
+
+- **Existing debt:** if lint, typecheck or tests already fail outside this work, are they fixed here or left alone?
+- **Reach:** may a fix touch code outside the feature (a shared module, another service) when that is the root cause, or should it stay inside and work around?
+- **Anything they want to be asked about** during the run, beyond what you must always ask (rule 4 of section 5).
+- Any product choice you can already see coming (two reasonable behaviours, naming, defaults).
+
+Skip a question the plan or the goal already answers. Criteria only the user can judge (look and feel, wording, "feels fast") do not go in any node's `definition_of_done`: no validator can pass them and the node would wait for a sign-off. List them under `## Review at Merge` in `plan.md`; the user sees that list when the graph finishes and before `/graph-merge`.
 
 ---
 
@@ -234,13 +250,24 @@ When a node fails during execution, the harness sends a `graph-failure` steer me
      ```
      Note: the remediation node's worktree starts from the failed node's `commit_sha` (including any WIP commit), so it builds on prior progress rather than starting from scratch.
      When a remediation itself fails (`rework_depth >= 1`), do not send the same agent and model again: set `work_agent` to `debugger`, or `work_model` to a stronger model, in the next remediation file. Concurrency and security fixes especially tend to fail round after round on the same model.
-   - **Spec / plan failure** (ambiguous, contradictory, or impossible DoD, missing external secret/dependency) OR **depth limit reached (`rework_depth >= max_rework_depth`)**:
-     Do NOT retry blindly. Escalate immediately:
+   - **Spec / plan failure** (ambiguous, contradictory, or impossible DoD) AND `rework_depth < max_rework_depth`:
+     Do NOT send a builder at the same DoD again, and do not stop to ask the user. The result is not merged until the user runs `/graph-merge`, so settle it yourself and put the decision on record, unless:
+     - it needs a credential, account, access or paid resource that is not available;
+     - resolving it acts outside the repository (deploy, publish, send, delete shared data);
+     - it changes what the feature does for its users, or drops an item from `plan.md`'s scope or Definition of Done;
+     - `plan.md`'s `## Decisions` says the user wants to be asked.
+
+     Otherwise take the option that serves `plan.md`'s Goal and `## Decisions`, preferring the root fix to a workaround (also when it means a fix to a finished upstream node's files). Never drop or weaken a criterion to get a pass: move it to the node that can meet it, or to `## Review at Merge` when only the user can judge it. Update affected downstream `WAITING` nodes, then:
+     ```sh
+     <cli> remediate <failed-id> <remediate.json> --class spec --decision "<what you decided and why>"
+     ```
+   - **One of the four exceptions above** OR **depth limit reached (`rework_depth >= max_rework_depth`)**:
+     Escalate:
      ```sh
      <cli> escalate <failed-id> --class <spec|implementation> --reason "<concrete explanation>"
      ```
-     Then explain the blocker to the user. `NEEDS_HUMAN` pauses only that branch.
+     Then explain the blocker to the user with your recommendation. `NEEDS_HUMAN` pauses only that branch.
    - **A validation failure whose findings are only `UNVERIFIED`** means two validators in a row ran out of time or lacked the environment; nothing they checked was wrong. The harness already continued it once. Do not send a builder: remediate with `"validation_only": true` and a task that says what is already built and may be reused, split the remaining checks across two such nodes if one time box cannot hold them, or ask the user whether to `accept`.
-5. **Builder-reported blockers.** A builder that finds the task impossible as specified writes `blocked.md`; the node goes straight to `NEEDS_HUMAN` (phase `blocked`) without validation and you receive a `Graph Node Blocked` message. Verify the claim, settle it with the user, then continue as in rule 6.
+5. **Builder-reported blockers.** A builder that finds the task impossible as specified writes `blocked.md`; the node goes to `FAILED` (phase `blocked`) without validation and you receive a `Graph Node Blocked` message. Verify the claim, then treat it as a spec / plan failure under rule 4: settle it yourself with `--decision`, or escalate when it is one of the four exceptions.
 6. **Resuming after user input on `NEEDS_HUMAN`:**
-   Once the user agrees on a resolution, update any affected downstream `WAITING` nodes with `update-node` if requirements changed, then run `remediate <id> <file> --class implementation --human` to unblock that branch. If the user's resolution is that the committed work stands as it is, run `accept <id> --reason "<their decision>"` instead of a remediation that only re-checks or signs off. The running harness picks either up automatically on the next tick.
+   Once the user agrees on a resolution, update any affected downstream `WAITING` nodes with `update-node` if requirements changed (a changed Definition of Done takes `--decision "user: <what they decided>"`), then run `remediate <id> <file> --class implementation --human` to unblock that branch. If the user's resolution is that the committed work stands as it is, run `accept <id> --reason "<their decision>"` instead of a remediation that only re-checks or signs off. The running harness picks either up automatically on the next tick.

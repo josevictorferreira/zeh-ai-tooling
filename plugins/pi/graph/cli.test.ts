@@ -271,3 +271,37 @@ test("accept takes a NEEDS_HUMAN node's commit as DONE, logs the reason, and ref
     assert.match(runCli([graphDir, "log"]).stdout, /accepted\s+a\s+reason="user: item 5 moves to a follow-up"/);
   });
 });
+
+test("a blocker settled without the user needs a recorded decision, as does a DoD change on a started graph", () => {
+  withGraph((graphDir) => {
+    const draft = join(graphDir, "draft.json");
+    writeFileSync(draft, JSON.stringify({
+      nodes: [
+        { id: "a", task_description: "t", definition_of_done: "d" },
+        { id: "b", input_node_ids: ["a"], task_description: "t", definition_of_done: "d" },
+      ],
+    }));
+    assert.equal(runCli([graphDir, "apply", draft]).code, 0);
+    // while planning, a DoD change is just planning
+    assert.equal(runCli([graphDir, "update-node", "b", "--dod", "d0"]).code, 0);
+
+    const store = open(graphDir);
+    patchMeta(store, { status: "RUNNING" });
+    transition(store, "a", "WAITING", "WORKING");
+    transition(store, "a", "WORKING", "FAILED", { failure_phase: "blocked", failure_reason: "example contradicts formula" });
+    store.close();
+
+    const fix = ["remediate", "a", "--id", "a-fix1", "--task", "use the formula", "--dod", "d"];
+    assert.match(runCli([graphDir, ...fix, "--class", "spec"]).stderr, /requires --decision/);
+    assert.match(runCli([graphDir, ...fix]).stderr, /requires --decision/);
+    assert.equal(runCli([graphDir, ...fix, "--class", "spec", "--decision", "the formula wins over the example"]).code, 0);
+
+    assert.match(runCli([graphDir, "update-node", "b", "--dod", "d2"]).stderr, /requires --decision/);
+    assert.equal(runCli([graphDir, "update-node", "b", "--task", "t2"]).code, 0);
+    assert.equal(runCli([graphDir, "update-node", "b", "--dod", "d2", "--decision", "item 2 moves to the sink"]).code, 0);
+
+    const log = runCli([graphDir, "log", "--json"]).stdout;
+    assert.match(log, /"type":"decision","node":"a","decision":"the formula wins over the example","remediation":"a-fix1"/);
+    assert.match(log, /"type":"decision","node":"b","decision":"item 2 moves to the sink","dod_changed":true/);
+  });
+});

@@ -1229,7 +1229,7 @@ export class GraphHarness {
     const sessionFile = agent.sessionFile ?? session?.session_file;
     const wt = node.worktree_path!;
 
-    // The builder reported a spec-level blocker: go to a human, skip validation (§A9)
+    // The builder reported a spec-level blocker: skip validation, the planner decides it (§A9)
     const blocked = readOptionalFile(this.blockedPath(node.id));
     if (blocked) {
       await this.endSession(node.id, sessionId, agent, session, "blocked", "builder reported a blocker");
@@ -1238,7 +1238,7 @@ export class GraphHarness {
         if (!node.research) commitSha = wipCommitIfDirty(wt, node.id) ?? revParse(wt, "HEAD");
         removeWorktree(this.repoDir, wt);
       }
-      transition(this.store, node.id, "WORKING", "NEEDS_HUMAN", {
+      transition(this.store, node.id, "WORKING", "FAILED", {
         failure_phase: "blocked",
         failure_class: "spec",
         failure_reason: blocked.length > 4_000 ? blocked.slice(0, 4_000) + "\n... [truncated]" : blocked,

@@ -1,3 +1,4 @@
+import type { GraphEvent } from "./events.ts";
 import type { NodeRecord } from "./store.ts";
 
 // Pure prompt builders for kickoff (planner), work, merge, unbiased validation,
@@ -168,6 +169,7 @@ export function buildKickoffPrompt(opts: {
       "   Fix any validation errors reported by `validate`.",
       "   List in `settings.baseline_checks` every lint, typecheck and test command a node's Definition of Done requires to exit 0; `/graph-start` runs them on the base commit and refuses to start while one fails.",
       "   Then review the draft against the skill's pre-start checklist (section 3) and fix what it turns up.",
+      "   Then ask the user, in ONE message, the standing questions the plan leaves open (skill section 3, \"Standing decisions\") and record the answers under `## Decisions` in `plan.md`. Once the graph runs you settle blockers from them without asking.",
       "4. Show the `render` topology output to the user and tell them to run `/graph-start` when ready to execute.",
       "",
       "Do NOT write implementation code.",
@@ -193,6 +195,7 @@ export function buildKickoffPrompt(opts: {
     "   - `## Scope` (In scope / Out of scope)",
     "   - `## Decisions`",
     "   - `## Definition of Done` (checkable items)",
+    "   - `## Review at Merge` (only if needed: criteria only the user can judge, such as look and feel or wording; no node checks them, the user sees the list before `/graph-merge`)",
     "3. Read `" + opts.skillPath + "` for the Graph CLI reference and DAG sizing rules.",
     "   - Available agents: " + [...opts.availableAgents].sort().join(", "),
     ...previous,
@@ -205,6 +208,7 @@ export function buildKickoffPrompt(opts: {
     "   Fix any validation errors reported by `validate`.",
     "   List in `settings.baseline_checks` every lint, typecheck and test command a node's Definition of Done requires to exit 0; `/graph-start` runs them on the base commit and refuses to start while one fails.",
     "   Then review the draft against the skill's pre-start checklist (section 3) and fix what it turns up.",
+    "   Then ask the user, in ONE message, the standing questions the plan leaves open (skill section 3, \"Standing decisions\") and record the answers under `## Decisions` in `plan.md`. Once the graph runs you settle blockers from them without asking.",
     "5. Show the `render` topology output to the user and tell them to run `/graph-start` when ready to execute.",
     "",
     "**Reminder of overrides:** Write ONLY to `" + planPath + "` and stop after building & validating the graph — do NOT write under `docs/`, do NOT run an implementation-plan skill, and do NOT write implementation code.",
@@ -299,7 +303,7 @@ export function buildWorkPrompt(opts: {
   if (blockedPath) {
     sections.push(
       "3. If the task cannot be done as specified (the plan or Definition of Done contradicts what you verified, or a required external resource or decision is missing), do not work around it: write the blocker and the evidence to `" +
-        blockedPath + "`, commit what you have, and end your turn. The node then goes to a human instead of a doomed validation.",
+        blockedPath + "`, commit what you have, and end your turn. The planner then settles it instead of the node going to a doomed validation.",
     );
   }
 
@@ -530,6 +534,33 @@ export interface FailedSessionInfo {
   reason?: string | null;
 }
 
+/** What the planner may not settle alone; everything else it decides and records. */
+const ASK_USER_ONLY = [
+  "- it needs a credential, account, access or paid resource that is not available;",
+  "- resolving it acts outside the repository (deploy, publish, send, delete shared data);",
+  "- it changes what the feature does for its users, or drops an item from `plan.md`'s scope or Definition of Done;",
+  "- `plan.md`'s `## Decisions` says the user wants to be asked.",
+];
+
+function ownDecisionLines(cmdBase: string, nodeId: string, nextId: string): string[] {
+  return [
+    "Settle it yourself unless one of these holds:",
+    ...ASK_USER_ONLY,
+    "",
+    "Anything else is your call: a worked example that contradicts its formula, a criterion on the wrong node, a failure that was already there outside the node's scope, a choice between two implementations. Take the option that serves `plan.md`'s Goal and `## Decisions`, and prefer the root fix to a workaround, also when it means a fix to a finished upstream node's files. Never drop or weaken a criterion to get a pass: move it to the node that can meet it, or, when only the user can judge it, to `plan.md`'s `## Review at Merge`.",
+    "",
+    "- **Your call:** update affected downstream `WAITING` nodes (`update-node <id> <patch.json> --decision \"...\"` when their Definition of Done changes), then:",
+    "  ```sh",
+    "  " + cmdBase + " remediate " + nodeId + " <remediate.json> --class spec --decision \"<what you decided and why, in a sentence or two>\"",
+    "  ```",
+    "  (`{ \"id\": \"" + nextId + "\", \"task_description\": \"...\", \"definition_of_done\": \"...\" }`.) The decision is shown to the user before `/graph-merge`; do not stop to ask.",
+    "- **The user's call:** pause this branch and ask, giving your recommendation:",
+    "  ```sh",
+    "  " + cmdBase + " escalate " + nodeId + " --class spec --reason \"<what the user must decide>\"",
+    "  ```",
+  ];
+}
+
 export function buildReplannerPrompt(opts: {
   graphDir: string;
   cliPath: string;
@@ -569,6 +600,34 @@ export function buildReplannerPrompt(opts: {
           "   ```",
         ]
         : []),
+    ].join("\n");
+  }
+
+  if (node.failure_phase === "blocked") {
+    return [
+      "# Graph Node Blocked: " + node.id,
+      "",
+      "The builder of `" + node.id + "` stopped and reported that the task cannot be done as specified. Its downstream branch waits until you resolve it.",
+      "",
+      "## Blocker (builder's claim — verify before acting)",
+      clip(node.failure_reason ?? "(empty)", LAST_MSG_CAP),
+      ...(node.commit_sha ? ["", "Work so far is committed at `" + node.commit_sha + "`; a remediation node starts from it."] : []),
+      ...(downstreamNodes.length > 0
+        ? ["", "## Downstream WAITING Nodes", ...downstreamNodes.map((d) => "- `" + d.id + "` (inputs: " + d.input_node_ids.join(", ") + ")")]
+        : []),
+      "",
+      "## Action Required",
+      "Check the claim against the repository or the live system yourself. Do NOT edit repository source code directly.",
+      "",
+      ...(atDepthLimit
+        ? [
+          "**Rework depth limit reached (" + node.rework_depth + "/" + node.max_rework_depth + ").** Only escalation is permitted:",
+          "```sh",
+          cmdBase + " escalate " + node.id + " --class spec --reason \"<concrete blocker>\"",
+          "```",
+          "then explain the blocker to the user with your recommendation.",
+        ]
+        : ownDecisionLines(cmdBase, node.id, node.id + "-fix" + (node.rework_depth + 1))),
     ].join("\n");
   }
 
@@ -662,14 +721,37 @@ export function buildReplannerPrompt(opts: {
       "  ```sh",
       "  " + cmdBase + " remediate " + node.id + " <remediate.json> --class implementation",
       "  ```",
-      "- **If spec/plan failure:** escalate to the user instead of retrying:",
-      "  ```sh",
-      "  " + cmdBase + " escalate " + node.id + " --class spec --reason \"<why DoD/spec needs human decision>\"",
-      "  ```",
+      "- **If spec/plan failure:** do not send a builder at the same Definition of Done again.",
+      "",
+      ...ownDecisionLines(cmdBase, node.id, nextId),
     );
   }
 
   return sections.join("\n");
+}
+
+/**
+ * What the user reads before merging a graph: decisions the planner took without
+ * them, nodes accepted as they stood, and `plan.md`'s `## Review at Merge` items.
+ * Empty when there is nothing to review.
+ */
+export function buildMergeReview(events: GraphEvent[], planText: string | null): string {
+  const lines: string[] = [];
+  const decisions = events.filter((e) => e.type === "decision");
+  if (decisions.length > 0) {
+    lines.push("## Decisions taken during the run", ...decisions.map((e) => "- `" + e.node + "`: " + String(e.decision)));
+  }
+  const accepted = events.filter((e) => e.type === "accepted");
+  if (accepted.length > 0) {
+    if (lines.length) lines.push("");
+    lines.push("## Nodes accepted without validation", ...accepted.map((e) => "- `" + e.node + "`: " + String(e.reason)));
+  }
+  const review = /^## Review at Merge[^\n]*\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(planText ?? "")?.[1].trim();
+  if (review) {
+    if (lines.length) lines.push("");
+    lines.push("## Review at Merge (from plan.md)", review);
+  }
+  return lines.join("\n");
 }
 
 /** Steer sent when a session has used most of its time budget. */

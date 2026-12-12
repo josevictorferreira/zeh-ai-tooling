@@ -26,7 +26,7 @@ import { checkGitRepo, checkDag, discoverAgentNames } from "./preflight.ts";
 import { formatEvent, readEvents } from "./events.ts";
 import { cleanGraphBranches, mergeResultBranch, revParse } from "./git.ts";
 import { GraphHarness, type GraphRunner } from "./harness.ts";
-import { buildKickoffPrompt } from "./prompts.ts";
+import { buildKickoffPrompt, buildMergeReview } from "./prompts.ts";
 import { renderAscii, renderMermaid, renderSummaryLine, renderWidgetLines } from "./render.ts";
 import { init, load, open, patchMeta, type GraphSnapshot } from "./store.ts";
 import { readSessionUsage } from "./telemetry.ts";
@@ -382,6 +382,11 @@ function makeSubagentRunner(exec: Exec, ctx: ExtensionContext): GraphRunner {
   };
 }
 
+function mergeReview(graphDir: string): string {
+  const planPath = join(graphDir, "plan.md");
+  return buildMergeReview(readEvents(graphDir), existsSync(planPath) ? readFileSync(planPath, "utf8") : null);
+}
+
 export default function graphExtension(pi: ExtensionAPI) {
   // Child-mode guard (§3.11): in a graph subagent, register ONLY the tool_call guard.
   if (process.env.PI_GRAPH_DIR) {
@@ -705,6 +710,7 @@ export default function graphExtension(pi: ExtensionAPI) {
           },
           onDone: ({ snap: doneSnap, resultBranch }) => {
             updateUi(ctx, doneSnap);
+            const review = mergeReview(harness.graphDir);
             const summary =
               renderAscii(doneSnap) +
               "\n\nResult branch: `" +
@@ -717,7 +723,8 @@ export default function graphExtension(pi: ExtensionAPI) {
               resultBranch.branch +
               ", then /graph-clean " +
               id +
-              ")";
+              ")" +
+              (review ? "\n\nReview before merging:\n\n" + review : "");
             void pi.sendMessage(
               {
                 customType: "graph-done",
@@ -877,6 +884,15 @@ export default function graphExtension(pi: ExtensionAPI) {
           "Merge into " + gitCheck.branch + "?",
           "Graph " + resolved.id + " was based on " + snap.meta.base_branch + ", but " + gitCheck.branch + " is checked out.",
         );
+        if (!ok) return;
+      }
+      const review = mergeReview(resolved.dir);
+      if (review && ctx.hasUI) {
+        pi.sendMessage(
+          { customType: "graph-review", display: true, content: "# Graph " + resolved.id + ": review before merging\n\n" + review, details: { graphId: resolved.id } },
+          { triggerTurn: false },
+        );
+        const ok = await ctx.ui.confirm("Merge graph " + resolved.id + "?", "Decisions taken without you and items left for your review are listed in the conversation.");
         if (!ok) return;
       }
       const merged = mergeResultBranch(repoDir, resolved.id);
