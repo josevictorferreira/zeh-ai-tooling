@@ -5,6 +5,7 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -224,6 +225,34 @@ function listGraphIds(repoDir: string): string[] {
   return readdirSync(root)
     .filter((entry) => /^\d{4}-/.test(entry) && existsSync(join(root, entry, "graph.db")))
     .sort();
+}
+
+/** Tab completions for a graph id: the cwd repo's unfinished graphs, newest first. */
+function openGraphCompletions(prefix: string): { value: string; label: string; description?: string }[] | null {
+  let repoDir: string;
+  try {
+    repoDir = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return null;
+  }
+  const items: { value: string; label: string; description?: string }[] = [];
+  for (const id of listGraphIds(repoDir).reverse()) {
+    if (!id.startsWith(prefix.trim())) continue;
+    let description: string | undefined;
+    try {
+      const graph = JSON.parse(readFileSync(join(graphsRootOf(repoDir), id, "graph.json"), "utf8"));
+      if (graph.meta.status === "DONE") continue;
+      const active = (graph.nodes as { state: string; remediated_by: string | null }[]).filter((n) => !n.remediated_by);
+      const blocked = active.filter((n) => n.state === "NEEDS_HUMAN" || n.state === "FAILED").length;
+      description =
+        graph.meta.status + ", " + active.filter((n) => n.state === "DONE").length + "/" + active.length + " done" +
+        (blocked ? ", " + blocked + " blocked" : "");
+    } catch {
+      // no readable export yet: still offer the id
+    }
+    items.push({ value: id, label: id, description });
+  }
+  return items.length > 0 ? items : null;
 }
 
 /** The settings of the repo's latest graph, from its exported `graph.json`. */
@@ -469,6 +498,7 @@ export default function graphExtension(pi: ExtensionAPI) {
   // ---- /graph-start [id] ----
   pi.registerCommand("graph-start", {
     description: "Run pre-flight checks, confirm topology, and execute (or resume) a task graph.",
+    getArgumentCompletions: openGraphCompletions,
     handler: async (args, ctx) => {
       if (process.env.PI_SUBAGENT_TASK) {
         ctx.ui.notify("Refused: /graph-start cannot run inside a subagent.", "error");
