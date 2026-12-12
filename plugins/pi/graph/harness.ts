@@ -27,6 +27,7 @@ import {
 import {
   buildMergePrompt,
   buildReplannerPrompt,
+  buildStalledReport,
   buildResearchPrompt,
   buildTimeWarning,
   buildValidationPrompt,
@@ -119,7 +120,8 @@ type LaunchRoleOptions = { failedInputId?: string; conflicts?: string[]; interru
 export interface HarnessCallbacks {
   onSnapshot?(snap: GraphSnapshot): void;
   onFailure?(event: { node: NodeRecord; prompt: string }): void;
-  onStalled?(snap: GraphSnapshot): void;
+  /** `report` is a user-facing summary of the blocking nodes and how to resume. */
+  onStalled?(snap: GraphSnapshot, report: string): void;
   onDone?(event: { snap: GraphSnapshot; resultBranch: ResultBranchInfo }): void;
   onNotify?(text: string, level: "info" | "warning" | "error"): void;
 }
@@ -195,6 +197,8 @@ export class GraphHarness {
   private nextModel = new Map<string, string>();
   private setups = new Map<string, SetupJob>();
   private lastStalledSig: string | undefined;
+  /** Nodes whose failure report this harness run delivered (a restart delivers none again). */
+  private reportedNow = new Set<string>();
 
   constructor(opts: HarnessOptions) {
     this.repoDir = opts.repoDir;
@@ -329,6 +333,7 @@ export class GraphHarness {
         const blocked = node.state === "NEEDS_HUMAN" && node.failure_phase === "blocked";
         if (node.state !== "FAILED" && !blocked) continue;
         patchNode(this.store, node.id, { failure_notified_at: this.nowIso() });
+        this.reportedNow.add(node.id);
         this.emitFailure(node, snap);
         this.event("failure-notified", node.id, { phase: node.failure_phase });
         mutated = true;
@@ -358,17 +363,29 @@ export class GraphHarness {
 
       if (mutated) this.syncOutputs();
 
-      const hasUnremediatedFailed = snap.nodes.some((n) => n.state === "FAILED" && !n.remediated_by);
-      if (post.stalled && !hasUnremediatedFailed) {
-        const blocking = snap.nodes
+      // a FAILED node reported in this run is the planner's to handle; one reported before a restart is not
+      const awaitingPlanner = snap.nodes.some(
+        (n) => n.state === "FAILED" && !n.remediated_by && this.reportedNow.has(n.id),
+      );
+      if (post.stalled && !awaitingPlanner) {
+        const blockers = snap.nodes
           .filter((n) => !n.remediated_by && (n.state === "NEEDS_HUMAN" || n.state === "FAILED"))
-          .map((n) => n.id + ":" + n.state)
-          .sort()
-          .join(",");
+          .sort((a, b) => a.id.localeCompare(b.id));
+        const blocking = blockers.map((n) => n.id + ":" + n.state).join(",");
         if (blocking && blocking !== this.lastStalledSig) {
           this.lastStalledSig = blocking;
           this.event("stalled", undefined, { blocking });
-          this.callbacks.onStalled?.(snap);
+          this.callbacks.onStalled?.(
+            snap,
+            buildStalledReport({
+              graphId: snap.meta.id,
+              graphDir: this.graphDir,
+              cliPath: this.cliPath,
+              nodeBin: this.nodeBin,
+              blockers,
+              reportedNow: this.reportedNow,
+            }),
+          );
         }
       } else {
         this.lastStalledSig = undefined;

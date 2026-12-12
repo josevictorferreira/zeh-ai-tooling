@@ -635,6 +635,42 @@ export function buildReplannerPrompt(opts: {
 }
 
 /** Steer sent when a session has used most of its time budget. */
+/**
+ * User-facing report for a graph that cannot advance. Nodes in `reportedNow`
+ * already got a full failure report in this harness run, so only their state is listed.
+ */
+export function buildStalledReport(opts: {
+  graphId: string;
+  graphDir: string;
+  cliPath: string;
+  nodeBin: string;
+  blockers: NodeRecord[];
+  reportedNow: ReadonlySet<string>;
+}): string {
+  const cmdBase = shellQuote(opts.nodeBin) + " " + shellQuote(opts.cliPath) + " " + shellQuote(opts.graphDir);
+  const lines: string[] = [
+    "# Graph " + opts.graphId + " is stalled",
+    "",
+    "Nothing can run until these nodes are resolved; everything downstream of them is paused.",
+  ];
+  for (const node of opts.blockers) {
+    lines.push("", "## `" + node.id + "` — " + node.state + " (" + (node.failure_phase ?? "unknown") + ")");
+    if (opts.reportedNow.has(node.id)) {
+      lines.push("Reported above.");
+      continue;
+    }
+    lines.push(clip(node.failure_reason ?? "(no reason recorded)", LAST_MSG_CAP));
+    if (node.verdict_path && node.failure_phase === "validation") lines.push("", "Verdict: `" + node.verdict_path + "`");
+    lines.push(
+      "",
+      node.state === "NEEDS_HUMAN"
+        ? "To resume: agree a resolution, then `" + cmdBase + " remediate " + node.id + " <remediate.json> --class <spec|implementation> --human`."
+        : "To resume: `" + cmdBase + " remediate " + node.id + " <remediate.json> --class implementation`, `retry " + node.id + "` (infrastructure failure) or `escalate " + node.id + "`.",
+    );
+  }
+  return lines.join("\n");
+}
+
 export function buildTimeWarning(opts: {
   role: string;
   minutesLeft: number;

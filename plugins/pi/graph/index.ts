@@ -616,11 +616,16 @@ export default function graphExtension(pi: ExtensionAPI) {
               { deliverAs: "steer", triggerTurn: true },
             );
           },
-          onStalled: (s) => {
+          onStalled: (s, report) => {
             const blockers = s.nodes
               .filter((n) => !n.remediated_by && (n.state === "NEEDS_HUMAN" || n.state === "FAILED"))
               .map((n) => n.id + " (" + n.state + ")")
               .join(", ");
+            // a toast alone is easy to miss and says nothing about why; keep the reason in the conversation
+            void pi.sendMessage(
+              { customType: "graph-stalled", display: true, content: report, details: { graphId: id } },
+              { triggerTurn: false },
+            );
             ctx.ui.notify("Graph " + id + " is stalled waiting on: " + blockers, "warning");
           },
           onDone: ({ snap: doneSnap, resultBranch }) => {

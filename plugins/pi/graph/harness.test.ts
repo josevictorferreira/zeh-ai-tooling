@@ -802,9 +802,10 @@ test("blocked.md moves the node to NEEDS_HUMAN without validation and notifies t
       }
     });
     const prompts: string[] = [];
+    const stalls: string[] = [];
     const harness = new GraphHarness({
       repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner,
-      callbacks: { onFailure: ({ prompt }) => prompts.push(prompt) },
+      callbacks: { onFailure: ({ prompt }) => prompts.push(prompt), onStalled: (_s, report) => stalls.push(report) },
     });
     for (let i = 0; i < 4; i++) await harness.step();
     const a = load(harness.store).nodes.find((n) => n.id === "a")!;
@@ -814,7 +815,21 @@ test("blocked.md moves the node to NEEDS_HUMAN without validation and notifies t
     assert.equal(prompts.length, 1);
     assert.match(prompts[0], /Blocked/);
     assert.match(prompts[0], /--human/);
+    assert.equal(stalls.length, 1);
+    assert.match(stalls[0], /`a` — NEEDS_HUMAN \(blocked\)\nReported above\./);
     harness.close();
+
+    // a restarted harness sends no failure report again, so the stall report carries the reason
+    const h2 = new GraphHarness({
+      repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner,
+      callbacks: { onFailure: ({ prompt }) => prompts.push(prompt), onStalled: (_s, report) => stalls.push(report) },
+    });
+    for (let i = 0; i < 2; i++) await h2.step();
+    assert.equal(prompts.length, 1);
+    assert.equal(stalls.length, 2);
+    assert.match(stalls[1], /internationalizationEnabled/);
+    assert.match(stalls[1], /remediate a .* --human/);
+    h2.close();
   } finally {
     rmSync(join(repoDir, ".."), { recursive: true, force: true });
   }
