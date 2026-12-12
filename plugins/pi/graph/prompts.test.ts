@@ -76,6 +76,8 @@ test("parseVerdictJson accepts valid pass/fail JSON and rejects malformed input"
   );
   assert.equal(fail?.verdict, "fail");
 
+  const partial = parseVerdictJson(JSON.stringify({ verdict: "fail", summary: "ran out of time", findings: [{ criterion: "DoD 6", status: "unverified", evidence: "not run" }] }));
+  assert.equal(partial?.findings[0].status, "unverified");
   assert.equal(parseVerdictJson("not json"), null);
   assert.equal(parseVerdictJson(JSON.stringify({ verdict: "maybe", summary: "x", findings: [] })), null);
   assert.equal(parseVerdictJson(JSON.stringify({ verdict: "pass", summary: "", findings: [] })), null);

@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { init, load, open, patchMeta, transition } from "./store.ts";
+import { init, load, open, patchMeta, patchNode, transition } from "./store.ts";
 
 const CLI = join(dirname(fileURLToPath(import.meta.url)), "cli.ts");
 
@@ -230,5 +230,44 @@ test("retry puts a crash-failed node back and log prints harness events", () => 
     assert.match(runCli([graphDir, "log"]).stdout, /no harness events/);
     writeFileSync(join(graphDir, "events.jsonl"), JSON.stringify({ ts: "2026-01-01T10:00:00.000Z", type: "launch", node: "a", role: "work" }) + "\n");
     assert.match(runCli([graphDir, "log", "--tail", "5"]).stdout, /10:00:00 launch\s+a\s+role="work"/);
+  });
+});
+
+test("accept takes a NEEDS_HUMAN node's commit as DONE, logs the reason, and refuses a node with no commit", () => {
+  withGraph((graphDir) => {
+    const draft = join(graphDir, "draft.json");
+    writeFileSync(draft, JSON.stringify({
+      settings: { baseline_checks: ["npm run lint"] },
+      nodes: [
+        { id: "a", task_description: "t", definition_of_done: "d" },
+        { id: "b", input_node_ids: ["a"], task_description: "t", definition_of_done: "d" },
+      ],
+    }));
+    assert.equal(runCli([graphDir, "apply", draft]).code, 0);
+    writeFileSync(draft, JSON.stringify({ settings: { baseline_checks: [""] }, nodes: [{ id: "a", task_description: "t", definition_of_done: "d" }] }));
+    assert.match(runCli([graphDir, "apply", draft]).stderr, /baseline_checks must be an array of non-empty shell commands/);
+
+    const store = open(graphDir);
+    assert.deepEqual(load(store).meta.baseline_checks, ["npm run lint"]);
+    patchMeta(store, { status: "RUNNING" });
+    transition(store, "a", "WAITING", "WORKING");
+    transition(store, "a", "WORKING", "NEEDS_HUMAN", { failure_phase: "blocked", failure_reason: "DoD 5 cannot be met here" });
+    store.close();
+
+    assert.match(runCli([graphDir, "accept", "a"]).stderr, /requires --reason/);
+    assert.match(runCli([graphDir, "accept", "a", "--reason", "ok"]).stderr, /no commit to accept/);
+    assert.match(runCli([graphDir, "accept", "b", "--reason", "ok"]).stderr, /FAILED or NEEDS_HUMAN/);
+
+    const s2 = open(graphDir);
+    patchNode(s2, "a", { commit_sha: "abc123" });
+    s2.close();
+    const accepted = runCli([graphDir, "accept", "a", "--reason", "user: item 5 moves to a follow-up"]);
+    assert.equal(accepted.code, 0, accepted.stderr);
+    const s3 = open(graphDir);
+    const a = load(s3).nodes[0];
+    s3.close();
+    assert.equal(a.state, "DONE");
+    assert.equal(a.failure_reason, "DoD 5 cannot be met here");
+    assert.match(runCli([graphDir, "log"]).stdout, /accepted\s+a\s+reason="user: item 5 moves to a follow-up"/);
   });
 });

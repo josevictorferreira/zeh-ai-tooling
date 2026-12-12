@@ -58,7 +58,7 @@ import {
   type SessionRole,
   type Store,
 } from "./store.ts";
-import { isLastAssistantEmptyStop, readSessionUsage, toolCallsSinceLastUser, type UsageTotals } from "./telemetry.ts";
+import { isLastAssistantEmptyStop, lastAssistantText, readSessionUsage, toolCallsSinceLastUser, type UsageTotals } from "./telemetry.ts";
 import { CODE_VERSION } from "./version.ts";
 
 // Deterministic DAG scheduler and node lifecycle harness (§3.8, §3.9).
@@ -76,6 +76,10 @@ const POOL_RETRY_MS = 15_000;
 const WARN_FRACTION = 0.8;
 /** Wait before each relaunch after a provider error; its length is the retry limit. */
 const PROVIDER_BACKOFF_MS = [30_000, 120_000, 300_000];
+/** The provider could not be reached at all (DNS, refused or timed-out connection): an outage, not a bad request. */
+const NETWORK_ERROR_RE = /EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|UND_ERR_CONNECT|Connect Timeout|Connection error|fetch failed/i;
+/** Wait between relaunches during an outage once PROVIDER_BACKOFF_MS is used up; these never fail the node. */
+const NETWORK_RETRY_MS = 600_000;
 const USAGE_REFRESH_MS = 60_000;
 const CLEANUP_TIMEOUT_MS = 60_000;
 
@@ -199,6 +203,10 @@ export class GraphHarness {
   private lastStalledSig: string | undefined;
   /** Nodes whose failure report this harness run delivered (a restart delivers none again). */
   private reportedNow = new Set<string>();
+  /** Consecutive unreachable-provider errors per node. */
+  private networkErrors = new Map<string, number>();
+  /** True until the first step ends: sessions found dead then died with the previous harness. */
+  private firstStep = true;
 
   constructor(opts: HarnessOptions) {
     this.repoDir = opts.repoDir;
@@ -228,6 +236,11 @@ export class GraphHarness {
 
   private nodeDir(nodeId: string): string {
     return join(this.graphDir, "nodes", nodeId);
+  }
+
+  /** Verdict of a validator that left criteria unverified, kept for the one that continues it. */
+  private partialVerdictPath(nodeId: string): string {
+    return join(this.nodeDir(nodeId), "verdict.partial.json");
   }
 
   private blockedPath(nodeId: string): string {
@@ -392,6 +405,7 @@ export class GraphHarness {
       }
     } finally {
       this.stepping = false;
+      this.firstStep = false;
     }
   }
 
@@ -626,7 +640,14 @@ export class GraphHarness {
       allowedSideEffects: snap.meta.allowed_side_effects,
     };
     const goal = snap.meta.summary?.trim() || snap.meta.goal;
-    const previousMessage = opts?.interrupted ? this.interruptNotes.get(node.id) : undefined;
+    // after a harness restart the in-memory note is gone: fall back to the dead session's transcript
+    const previousSessionFile = opts?.interrupted
+      ? // same role only: a validator must never be handed the builder's words
+        loadNode(this.store, node.id)?.sessions.filter((s) => s.role === role && s.session_file && existsSync(s.session_file)).at(-1)?.session_file ?? undefined
+      : undefined;
+    const previousMessage = opts?.interrupted
+      ? this.interruptNotes.get(node.id) ?? lastAssistantText(previousSessionFile)
+      : undefined;
     this.interruptNotes.delete(node.id);
     // provider_errors is back at 0 after `retry`, whose explicit models then win over a fallback
     if (node.provider_errors === 0) this.nextModel.delete(this.modelKey(node.id, role));
@@ -672,6 +693,7 @@ export class GraphHarness {
         priorAttempt: this.collectPriorAttempt(node, snap),
         interrupted: opts?.interrupted,
         previousMessage,
+        previousSessionFile,
         context,
       });
     } else {
@@ -686,6 +708,8 @@ export class GraphHarness {
         verdictPath: node.verdict_path!,
         interrupted: opts?.interrupted,
         previousMessage,
+        previousSessionFile,
+        partialVerdict: parseVerdictJson(readOptionalFile(this.partialVerdictPath(node.id)) ?? ""),
         context,
       });
     }
@@ -937,10 +961,41 @@ export class GraphHarness {
     snap: GraphSnapshot,
     role: SessionRole,
     reason: string,
-    opts?: { lastMessage?: string; providerError?: boolean; model?: string | null },
+    opts?: { lastMessage?: string; providerError?: boolean; model?: string | null; harnessRestart?: boolean },
   ): Promise<void> {
     if (opts?.lastMessage) this.interruptNotes.set(node.id, opts.lastMessage);
     const state = node.state as ActiveState;
+
+    if (opts?.harnessRestart) {
+      // the session died with the previous harness, not through any fault of the node: no respawn budget used
+      patchNode(this.store, node.id, { active_session_id: null });
+      this.event("respawn", node.id, { reason, harness_restart: true });
+      await this.recoverNode(loadNode(this.store, node.id)!, snap);
+      return;
+    }
+
+    if (opts?.providerError && NETWORK_ERROR_RE.test(reason)) {
+      // An outage ends on its own: keep trying, slowly, without spending the provider retry budget.
+      const count = this.networkErrors.get(node.id) ?? 0;
+      this.networkErrors.set(node.id, count + 1);
+      const delay = PROVIDER_BACKOFF_MS[count] ?? NETWORK_RETRY_MS;
+      patchNode(this.store, node.id, {
+        active_session_id: null,
+        retry_after: new Date(this.now() + delay).toISOString(),
+      });
+      this.event("respawn", node.id, { reason, delay_s: delay / 1000, network_error: true });
+      // one notice when it starts and one when it settles into the slow retry, not one per attempt
+      if (count === 0 || count === PROVIDER_BACKOFF_MS.length) {
+        this.callbacks.onNotify?.(
+          "Graph node " + node.id + ": " + reason + "; " +
+            (count === 0
+              ? "retrying in " + Math.round(delay / 1000) + "s"
+              : "provider still unreachable, retrying every " + Math.round(NETWORK_RETRY_MS / 60_000) + " min until it answers"),
+          "warning",
+        );
+      }
+      return;
+    }
 
     if (opts?.providerError) {
       // Provider errors back off and may switch model; they do not use the crash respawn budget (§A3).
@@ -1101,6 +1156,7 @@ export class GraphHarness {
     // Settled normally with a new turn beyond last handled turn
     const prevTurns = this.handledTurns.get(sessionId) ?? 0;
     if (agent && agent.status === "idle" && agent.turns > prevTurns) {
+      this.networkErrors.delete(node.id);
       if (role === "merge") {
         await this.handleMergeSettled(node, snap, agent, activeSession);
       } else if (role === "work") {
@@ -1119,7 +1175,10 @@ export class GraphHarness {
     // Crashed / exited / pane vanished -> heartbeat case 4 (respawn)
     const reason = agent ? "subagent " + agent.status + " unexpectedly (pane " + (agent.paneAlive ? "alive" : "gone") + ")" : "subagent task record vanished";
     await this.endSession(node.id, sessionId, agent, activeSession, "crash", reason);
-    await this.respawnOrFail(loadNode(this.store, node.id)!, snap, role, reason, { lastMessage: agent?.result });
+    await this.respawnOrFail(loadNode(this.store, node.id)!, snap, role, reason, {
+      lastMessage: agent?.result,
+      harnessRestart: !agent && this.firstStep,
+    });
     return true;
   }
 
@@ -1335,7 +1394,21 @@ export class GraphHarness {
       }
     }
 
-    const passed = parsed?.verdict === "pass";
+    const unverified = parsed ? parsed.findings.filter((f) => f.status === "unverified").length : 0;
+    const passed = parsed?.verdict === "pass" && unverified === 0;
+
+    // Out of time is not a defect: when nothing checked was wrong, one more validator finishes the rest.
+    const continued = node.sessions.some((s) => s.role === "validation" && s.outcome === "incomplete");
+    if (parsed && verdictRaw && unverified > 0 && !parsed.findings.some((f) => f.status === "fail") && !continued) {
+      await this.endSession(node.id, sessionId, agent, session, "incomplete", unverified + " criteria left unverified");
+      writeFileSync(this.partialVerdictPath(node.id), verdictRaw, "utf8");
+      unlinkSync(verdictPath);
+      patchNode(this.store, node.id, { active_session_id: null });
+      this.event("validation-continue", node.id, { unverified });
+      await this.launchRole(loadNode(this.store, node.id)!, snap, "validation");
+      return;
+    }
+
     await this.endSession(node.id, sessionId, agent, session, passed ? "pass" : "fail",
       parsed ? undefined : "no valid verdict.json");
 

@@ -262,8 +262,8 @@ function readPreviousSettings(repoDir: string): { graphId: string; settings: Rec
   try {
     const meta = JSON.parse(readFileSync(join(graphsRootOf(repoDir), graphId, "graph.json"), "utf8")).meta;
     const settings: Record<string, unknown> = {};
-    for (const key of ["max_parallel", "max_rework_depth", "node_timeout_min", "worktree_setup", "allowed_side_effects"]) {
-      if (meta?.[key] != null) settings[key] = meta[key];
+    for (const key of ["max_parallel", "max_rework_depth", "node_timeout_min", "worktree_setup", "allowed_side_effects", "baseline_checks"]) {
+      if (meta?.[key] != null && !(Array.isArray(meta[key]) && meta[key].length === 0)) settings[key] = meta[key];
     }
     return { graphId, settings };
   } catch {
@@ -299,6 +299,9 @@ function resolveGraphDir(repoDir: string, idArg?: string): { id: string; dir: st
   if (prefix.length > 1) return { error: "Ambiguous graph id \"" + trimmed + "\": " + prefix.join(", ") };
   return { error: "Graph \"" + trimmed + "\" not found. Known: " + ids.join(", ") };
 }
+
+/** Longest a single baseline check may run before /graph-start gives up on it. */
+const BASELINE_TIMEOUT_MS = 15 * 60_000;
 
 function isPidAlive(pid: number): boolean {
   try {
@@ -586,6 +589,37 @@ export default function graphExtension(pi: ExtensionAPI) {
       const ascii = renderAscii(snap);
       writeFileSync(join(graphDir, "graph.mmd"), renderMermaid(snap), "utf8");
 
+      if (snap.meta.status === "PLANNING" && snap.meta.baseline_checks.length > 0) {
+        // A gate that already fails on the base commit makes every DoD that names it unsatisfiable.
+        ctx.ui.notify("Running " + snap.meta.baseline_checks.length + " baseline check(s) on the base commit…", "info");
+        const failed: string[] = [];
+        for (const command of snap.meta.baseline_checks) {
+          const res = await pi.exec("sh", ["-c", command], { cwd: repoDir, timeout: BASELINE_TIMEOUT_MS });
+          if (res.code === 0) continue;
+          const tail = (res.stdout + "\n" + res.stderr).trim().split("\n").slice(-30).join("\n");
+          failed.push("### `" + command + "` (exit " + res.code + ")\n```\n" + tail + "\n```");
+        }
+        if (failed.length > 0) {
+          void pi.sendMessage(
+            {
+              customType: "graph-baseline",
+              display: true,
+              content:
+                "# Graph " + id + ": baseline checks fail before any node runs\n\n" +
+                "These `baseline_checks` fail on the current checkout, so no node could satisfy a Definition of Done that requires them. " +
+                "The graph was not started.\n\n" + failed.join("\n\n") + "\n\n" +
+                "Fix the plan, then re-run `apply` and tell the user to run `/graph-start` again: add a first node that restores the gate " +
+                "(every node that needs it takes it as input), or scope the DoD commands to what passes today, or drop a check that no DoD relies on. " +
+                "Tell the user which you chose.",
+              details: { graphId: id },
+            },
+            { triggerTurn: true },
+          );
+          ctx.ui.notify("Graph " + id + " not started: " + failed.length + " baseline check(s) failed.", "error");
+          return;
+        }
+      }
+
       if (snap.meta.status === "PLANNING") {
         const dirtyNote = isDirty
           ? "\n\nWarning: main checkout has uncommitted changes (they are NOT part of the graph)."
@@ -657,6 +691,17 @@ export default function graphExtension(pi: ExtensionAPI) {
               { triggerTurn: false },
             );
             ctx.ui.notify("Graph " + id + " is stalled waiting on: " + blockers, "warning");
+            // nobody may be watching the terminal: same desktop notifier as the notify extension
+            const off = ["0", "false", "off"].includes((process.env.NOTIFY_ENABLED || "1").toLowerCase());
+            if (!off) {
+              void pi
+                .exec(
+                  process.env.NOTIFY_COMMAND || "notify-send",
+                  ["--app-name", "pi", "--urgency", "critical", "--expire-time", "0", "pi graph " + id + ": needs you", "Stalled on " + blockers],
+                  { timeout: 5000 },
+                )
+                .catch(() => {});
+            }
           },
           onDone: ({ snap: doneSnap, resultBranch }) => {
             updateUi(ctx, doneSnap);

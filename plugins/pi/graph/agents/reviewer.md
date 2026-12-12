@@ -27,5 +27,5 @@ Rules:
     ]
   }
   ```
-  Use `"pass"` or `"fail"` for `verdict` and each finding's `status`. Any criterion without concrete verification evidence MUST be marked `"fail"`. If ANY criterion is `"fail"`, the overall `verdict` MUST be `"fail"`.
+  Use `"pass"` or `"fail"` for `verdict`, and `"pass"`, `"fail"` or `"unverified"` for each finding's `status`. A criterion you checked and found wrong, or cannot show concrete evidence for, MUST be `"fail"`. A criterion you could not check at all (out of time, environment unavailable) is `"unverified"`, with what is missing as its evidence: the harness then has a second validator finish only those. Unless EVERY criterion is `"pass"`, the overall `verdict` MUST be `"fail"`.
 - Add one extra finding with criterion `"Standards: the diff follows the repository's documented standards"`. Mark it `"fail"` only for a breach of a documented standard, citing the file and rule. List baseline smells in its evidence as judgement calls without failing it.

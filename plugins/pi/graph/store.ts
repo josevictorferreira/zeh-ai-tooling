@@ -20,8 +20,9 @@ export const ALLOWED_TRANSITIONS: Record<NodeState, readonly NodeState[]> = {
   VALIDATING: ["DONE", "FAILED"],
   DONE: [],
   // FAILED -> WAITING / VALIDATING: `retry` after an infrastructure failure (crash phase).
-  FAILED: ["NEEDS_HUMAN", "WAITING", "VALIDATING"],
-  NEEDS_HUMAN: [],
+  // FAILED / NEEDS_HUMAN -> DONE: `accept`, the user taking the node's commit as it stands.
+  FAILED: ["NEEDS_HUMAN", "WAITING", "VALIDATING", "DONE"],
+  NEEDS_HUMAN: ["DONE"],
 };
 
 export interface MetaRecord {
@@ -39,6 +40,8 @@ export interface MetaRecord {
   summary: string | null;
   /** External side effects nodes may cause (e.g. "may create test users in realm X"). */
   allowed_side_effects: string | null;
+  /** Gate commands (lint, typecheck, tests) that must pass on the base commit before the graph starts. */
+  baseline_checks: string[];
   harness_pid: number | null;
   /** Source hash of the harness code the running Pi loaded (see version.ts). */
   harness_version: string | null;
@@ -130,6 +133,7 @@ export interface GraphSettingsDraft {
   worktree_setup?: string | null;
   summary?: string | null;
   allowed_side_effects?: string | null;
+  baseline_checks?: string[] | null;
 }
 
 export interface NodeDraft {
@@ -219,6 +223,7 @@ CREATE TABLE IF NOT EXISTS meta (
   worktree_setup TEXT,
   summary TEXT,
   allowed_side_effects TEXT,
+  baseline_checks TEXT,
   harness_pid INTEGER,
   harness_version TEXT,
   created_at TEXT NOT NULL,
@@ -434,6 +439,7 @@ function hydrateMeta(row: Record<string, unknown>): MetaRecord {
     worktree_setup: row.worktree_setup == null ? null : String(row.worktree_setup),
     summary: row.summary == null ? null : String(row.summary),
     allowed_side_effects: row.allowed_side_effects == null ? null : String(row.allowed_side_effects),
+    baseline_checks: typeof row.baseline_checks === "string" ? (JSON.parse(row.baseline_checks) as string[]) : [],
     harness_pid: row.harness_pid == null ? null : Number(row.harness_pid),
     harness_version: row.harness_version == null ? null : String(row.harness_version),
     created_at: String(row.created_at),
@@ -467,6 +473,7 @@ const MIGRATIONS: ReadonlyArray<readonly [table: string, column: string, ddl: st
   ["meta", "summary", "TEXT"],
   ["meta", "allowed_side_effects", "TEXT"],
   ["meta", "harness_version", "TEXT"],
+  ["meta", "baseline_checks", "TEXT"],
   ["nodes", "validation_only", "INTEGER NOT NULL DEFAULT 0"],
   ["nodes", "research", "INTEGER NOT NULL DEFAULT 0"],
   ["nodes", "locks", "TEXT NOT NULL DEFAULT '[]'"],
@@ -630,6 +637,10 @@ export function applyGraph(store: Store, spec: GraphDraft): void {
       spec.settings && "allowed_side_effects" in spec.settings
         ? (spec.settings.allowed_side_effects ?? null)
         : meta.allowed_side_effects;
+    const baselineChecks =
+      spec.settings && "baseline_checks" in spec.settings
+        ? [...(spec.settings.baseline_checks ?? [])]
+        : meta.baseline_checks;
 
     const normalized = spec.nodes.map((n) => ({
       id: n.id,
@@ -654,7 +665,8 @@ export function applyGraph(store: Store, spec: GraphDraft): void {
       nodeTimeoutMin === meta.node_timeout_min &&
       worktreeSetup === meta.worktree_setup &&
       summary === meta.summary &&
-      allowedSideEffects === meta.allowed_side_effects;
+      allowedSideEffects === meta.allowed_side_effects &&
+      JSON.stringify(baselineChecks) === JSON.stringify(meta.baseline_checks);
     const nodesSame =
       existing.length === normalized.length &&
       existing.every((e, i) => {
@@ -680,9 +692,9 @@ export function applyGraph(store: Store, spec: GraphDraft): void {
     store.db
       .prepare(
         `UPDATE meta SET max_parallel = ?, max_rework_depth = ?, node_timeout_min = ?, worktree_setup = ?,
-           summary = ?, allowed_side_effects = ?`,
+           summary = ?, allowed_side_effects = ?, baseline_checks = ?`,
       )
-      .run(maxParallel, maxReworkDepth, nodeTimeoutMin, worktreeSetup, summary, allowedSideEffects);
+      .run(maxParallel, maxReworkDepth, nodeTimeoutMin, worktreeSetup, summary, allowedSideEffects, JSON.stringify(baselineChecks));
 
     store.db.prepare("DELETE FROM sessions").run();
     store.db.prepare("DELETE FROM nodes").run();
@@ -885,6 +897,27 @@ export function escalate(
     failure_class: opts.failureClass,
     failure_reason: opts.reason,
   });
+}
+
+/**
+ * The user takes a FAILED or NEEDS_HUMAN node's commit as it stands: the node
+ * becomes DONE with no further session, and its dependents build on that commit.
+ * The failure fields stay as the record of what was waived.
+ */
+export function acceptNode(store: Store, id: string): NodeRecord {
+  const node = loadNode(store, id);
+  if (!node) throw new Error("node \"" + id + "\" not found");
+  if (node.state !== "FAILED" && node.state !== "NEEDS_HUMAN") {
+    throw new Error("accept requires node \"" + id + "\" to be FAILED or NEEDS_HUMAN (current: " + node.state + ")");
+  }
+  if (node.remediated_by) {
+    throw new Error("node \"" + id + "\" is already remediated by \"" + node.remediated_by + "\"");
+  }
+  if (!node.commit_sha) {
+    throw new Error("node \"" + id + "\" has no commit to accept; use remediate");
+  }
+  transition(store, id, node.state, "DONE", { completed_at: new Date().toISOString() });
+  return loadNode(store, id)!;
 }
 
 export function insertSession(store: Store, session: NewSessionRecord): void {

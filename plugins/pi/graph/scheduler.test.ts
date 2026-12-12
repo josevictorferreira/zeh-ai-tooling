@@ -21,6 +21,7 @@ function makeMeta(overrides: Partial<MetaRecord> = {}): MetaRecord {
     worktree_setup: null,
     summary: null,
     allowed_side_effects: null,
+    baseline_checks: [],
     harness_pid: 1,
     harness_version: null,
     created_at: "2026-12-02T00:00:00Z",

@@ -1,9 +1,10 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { formatEvent, readEvents } from "./events.ts";
+import { appendEvent, formatEvent, readEvents } from "./events.ts";
 import { checkDag, discoverAgentNames, lintDag } from "./preflight.ts";
 import { renderAscii, renderMermaid } from "./render.ts";
 import {
+  acceptNode,
   applyGraph,
   escalate,
   load,
@@ -37,6 +38,7 @@ const COMMANDS = new Set([
   "remediate",
   "escalate",
   "retry",
+  "accept",
   "log",
 ]);
 
@@ -158,7 +160,7 @@ function assertAgentKnown(role: string, name: string | undefined, known: Readonl
 }
 
 // Commands that change a graph a live harness may be running.
-const MUTATING_COMMANDS = new Set(["apply", "update-node", "remediate", "escalate", "retry"]);
+const MUTATING_COMMANDS = new Set(["apply", "update-node", "remediate", "escalate", "retry", "accept"]);
 
 function main(): void {
   // Firm access control (§3.6): subagents may never invoke the Graph CLI.
@@ -170,7 +172,7 @@ function main(): void {
   const parsed = parseArgs(process.argv.slice(2));
   if (!parsed.command) {
     die(
-      "usage: cli.ts <graph-dir> <apply|validate|show|render|update-node|remediate|escalate|retry|log> [args...]",
+      "usage: cli.ts <graph-dir> <apply|validate|show|render|update-node|remediate|escalate|retry|accept|log> [args...]",
     );
   }
 
@@ -214,6 +216,7 @@ function main(): void {
             max_parallel: snap.meta.max_parallel,
             max_rework_depth: snap.meta.max_rework_depth,
             node_timeout_min: snap.meta.node_timeout_min,
+            baseline_checks: snap.meta.baseline_checks,
           },
         });
         if (!check.ok) {
@@ -406,6 +409,18 @@ function main(): void {
         }
         const node = retryNode(store, nodeId, { work_model: workModel, validator_model: valModel });
         process.stdout.write("Node " + nodeId + " is " + node.state + " again; the running harness picks it up on its next tick.\n");
+        process.stdout.write(renderAscii(load(store)) + "\n");
+        break;
+      }
+
+      case "accept": {
+        const nodeId = parsed.positionals[0];
+        if (!nodeId) die("accept requires <node-id>");
+        const reason = strFlag(parsed.flags, "reason");
+        if (!reason || !reason.trim()) die("accept requires --reason <text> (the user's decision)");
+        const node = acceptNode(store, nodeId);
+        appendEvent(graphDir, { ts: new Date().toISOString(), type: "accepted", node: nodeId, reason, commit: node.commit_sha });
+        process.stdout.write("Node " + nodeId + " is DONE at " + node.commit_sha + "; the running harness picks up its dependents on its next tick.\n");
         process.stdout.write(renderAscii(load(store)) + "\n");
         break;
       }

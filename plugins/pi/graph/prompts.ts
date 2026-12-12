@@ -19,7 +19,8 @@ function shellQuote(value: string): string {
 
 export interface VerdictFinding {
   criterion: string;
-  status: "pass" | "fail";
+  /** `unverified`: not checked (out of time, environment unavailable), as opposed to checked and wrong. */
+  status: "pass" | "fail" | "unverified";
   evidence: string;
 }
 
@@ -47,7 +48,7 @@ export function parseVerdictJson(raw: string): VerdictData | null {
     if (!item || typeof item !== "object") return null;
     const f = item as Record<string, unknown>;
     if (typeof f.criterion !== "string" || !f.criterion.trim()) return null;
-    if (f.status !== "pass" && f.status !== "fail") return null;
+    if (f.status !== "pass" && f.status !== "fail" && f.status !== "unverified") return null;
     if (typeof f.evidence !== "string") return null;
     findings.push({ criterion: f.criterion, status: f.status, evidence: f.evidence });
   }
@@ -101,10 +102,13 @@ function contextSection(ctx: NodeContext | undefined): string[] {
   return ["", "## Environment", ...lines];
 }
 
-function interruptedNote(kind: string, previousMessage: string | undefined): string[] {
+function interruptedNote(kind: string, previousMessage: string | undefined, sessionFile?: string): string[] {
   const lines = [
     "**Note:** A previous " + (kind ? kind + " " : "") + "session was interrupted; inspect `git status` and `git log` and continue.",
   ];
+  if (sessionFile) {
+    lines.push("Its transcript is `" + sessionFile + "` (JSON lines); read its tail if you need what it had already found out.");
+  }
   if (previousMessage && previousMessage.trim()) {
     lines.push(
       "",
@@ -162,6 +166,8 @@ export function buildKickoffPrompt(opts: {
       "   " + cliCmd + " render",
       "   ```",
       "   Fix any validation errors reported by `validate`.",
+      "   List in `settings.baseline_checks` every lint, typecheck and test command a node's Definition of Done requires to exit 0; `/graph-start` runs them on the base commit and refuses to start while one fails.",
+      "   Then review the draft against the skill's pre-start checklist (section 3) and fix what it turns up.",
       "4. Show the `render` topology output to the user and tell them to run `/graph-start` when ready to execute.",
       "",
       "Do NOT write implementation code.",
@@ -197,6 +203,8 @@ export function buildKickoffPrompt(opts: {
     "   " + cliCmd + " render",
     "   ```",
     "   Fix any validation errors reported by `validate`.",
+    "   List in `settings.baseline_checks` every lint, typecheck and test command a node's Definition of Done requires to exit 0; `/graph-start` runs them on the base commit and refuses to start while one fails.",
+    "   Then review the draft against the skill's pre-start checklist (section 3) and fix what it turns up.",
     "5. Show the `render` topology output to the user and tell them to run `/graph-start` when ready to execute.",
     "",
     "**Reminder of overrides:** Write ONLY to `" + planPath + "` and stop after building & validating the graph — do NOT write under `docs/`, do NOT run an implementation-plan skill, and do NOT write implementation code.",
@@ -212,6 +220,7 @@ export function buildWorkPrompt(opts: {
   priorAttempt?: PriorAttemptContext;
   interrupted?: boolean;
   previousMessage?: string;
+  previousSessionFile?: string;
   context?: NodeContext;
 }): string {
   const { goal, node, handoffPath, blockedPath, upstreamHandoffs, priorAttempt, interrupted } = opts;
@@ -223,7 +232,7 @@ export function buildWorkPrompt(opts: {
   ];
 
   if (interrupted) {
-    sections.push(...interruptedNote("", opts.previousMessage));
+    sections.push(...interruptedNote("", opts.previousMessage, opts.previousSessionFile));
   }
 
   sections.push(
@@ -376,6 +385,9 @@ export function buildValidationPrompt(opts: {
   verdictPath: string;
   interrupted?: boolean;
   previousMessage?: string;
+  previousSessionFile?: string;
+  /** Verdict of an earlier validator of this commit that left criteria unverified. */
+  partialVerdict?: VerdictData | null;
   context?: NodeContext;
 }): string {
   const { goal, node, baseSha, startSha, commitSha, verdictPath, interrupted } = opts;
@@ -395,7 +407,24 @@ export function buildValidationPrompt(opts: {
   );
 
   if (interrupted) {
-    sections.push(...interruptedNote("validation", opts.previousMessage));
+    sections.push(...interruptedNote("validation", opts.previousMessage, opts.previousSessionFile));
+  }
+
+  const partial = opts.partialVerdict;
+  if (partial) {
+    const done = partial.findings.filter((f) => f.status === "pass");
+    const open = partial.findings.filter((f) => f.status !== "pass");
+    sections.push(
+      "## Earlier Validation (continue it)",
+      "An earlier validator of this same commit could not finish. Do not start over.",
+      "",
+      "Already verified: copy these findings into your verdict as `pass` with their evidence, and do not re-run them:",
+      ...(done.length ? done.map((f) => "- " + f.criterion + " — " + clip(f.evidence, 600)) : ["- (none)"]),
+      "",
+      "Still to verify (do these first, cheapest first):",
+      ...open.map((f) => "- " + f.criterion + (f.evidence.trim() ? " — earlier note: " + clip(f.evidence, 600) : "")),
+      "",
+    );
   }
 
   const subject = node.validation_only
@@ -443,7 +472,8 @@ export function buildValidationPrompt(opts: {
     diffInstruction,
     "- Do NOT modify repository files, do NOT create commits, and leave `git status` clean with `HEAD` at `" + commitSha + "`.",
     "- Write your structured JSON verdict to `" + verdictPath + "` (you may use the `write` tool for this exact path) with shape:",
-    "  `{ \"verdict\": \"pass\" | \"fail\", \"summary\": \"...\", \"findings\": [{ \"criterion\": \"...\", \"status\": \"pass\" | \"fail\", \"evidence\": \"...\" }] }`.",
+    "  `{ \"verdict\": \"pass\" | \"fail\", \"summary\": \"...\", \"findings\": [{ \"criterion\": \"...\", \"status\": \"pass\" | \"fail\" | \"unverified\", \"evidence\": \"...\" }] }`.",
+    "- Use `unverified` only for a criterion you could not check (out of time, environment unavailable), saying what is missing; a criterion you checked and found wrong is `fail`. The verdict is `pass` only when every finding is `pass`.",
   );
 
   return sections.join("\n");
@@ -531,6 +561,14 @@ export function buildReplannerPrompt(opts: {
       "   ```sh",
       "   " + cmdBase + " remediate " + node.id + " <remediate.json> --class spec --human",
       "   ```",
+      ...(node.commit_sha
+        ? [
+          "   If the user decides the committed work is acceptable as it stands, record that instead (no new node, no validator run):",
+          "   ```sh",
+          "   " + cmdBase + " accept " + node.id + " --reason \"<the user's decision>\"",
+          "   ```",
+        ]
+        : []),
     ].join("\n");
   }
 
@@ -664,7 +702,8 @@ export function buildStalledReport(opts: {
     lines.push(
       "",
       node.state === "NEEDS_HUMAN"
-        ? "To resume: agree a resolution, then `" + cmdBase + " remediate " + node.id + " <remediate.json> --class <spec|implementation> --human`."
+        ? "To resume: agree a resolution, then `" + cmdBase + " remediate " + node.id + " <remediate.json> --class <spec|implementation> --human`" +
+          (node.commit_sha ? ", or `accept " + node.id + " --reason \"<decision>\"` to take its commit as it stands." : ".")
         : "To resume: `" + cmdBase + " remediate " + node.id + " <remediate.json> --class implementation`, `retry " + node.id + "` (infrastructure failure) or `escalate " + node.id + "`.",
     );
   }
@@ -682,7 +721,7 @@ export function buildTimeWarning(opts: {
   if (opts.role === "validation") {
     return head +
       "Stop starting new checks. Write the verdict now to `" + (opts.verdictPath ?? "verdict.json") +
-      "`: mark every criterion you could not verify `fail` with what is missing, then end your turn.";
+      "`: mark every criterion you could not verify `unverified` with what is missing, then end your turn.";
   }
   if (opts.role === "merge") {
     return head + "Finish resolving the merge, commit it, leave `git status` clean, and end your turn.";

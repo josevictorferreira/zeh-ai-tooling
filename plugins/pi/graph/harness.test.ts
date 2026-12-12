@@ -11,7 +11,7 @@ import {
   type LaunchAgentRequest,
   type UsageTotals,
 } from "./harness.ts";
-import { applyGraph, init, load, patchMeta, remediate, retryNode } from "./store.ts";
+import { acceptNode, applyGraph, init, load, patchMeta, remediate, retryNode } from "./store.ts";
 import { readEvents } from "./events.ts";
 import { revParse } from "./git.ts";
 
@@ -466,8 +466,11 @@ test("restart recovery: new GraphHarness recovers WORKING node with vanished pan
     store.close();
 
     // First harness launches n1 and leaves it running, then crashes/exits
-    const runner1 = new FakeRunner(() => {
+    const transcript = join(graphDir, "old-session.jsonl");
+    writeFileSync(transcript, JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Found the bug in parser.ts" }] } }) + "\n");
+    const runner1 = new FakeRunner((_id, _req, task) => {
       // stays running
+      task.snap = { ...task.snap, sessionFile: transcript };
     });
     const h1 = new GraphHarness({ repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner: runner1 });
     await h1.step();
@@ -483,6 +486,9 @@ test("restart recovery: new GraphHarness recovers WORKING node with vanished pan
     const runner2 = new FakeRunner((_id, req, task) => {
       if (req.title === "work:n1") {
         sawInterruptedPrompt = req.prompt.includes("previous session was interrupted");
+        // the dead session's transcript stands in for the note the old harness held in memory
+        assert.match(req.prompt, /Found the bug in parser\.ts/);
+        assert.ok(req.prompt.includes(transcript));
         commitFile(req.cwd, "recovered.txt", "ok\n", "recovered commit");
         writeHandoff(req);
         task.snap = { ...task.snap, status: "idle", turns: 1 };
@@ -495,7 +501,7 @@ test("restart recovery: new GraphHarness recovers WORKING node with vanished pan
     const h2 = new GraphHarness({ repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner: runner2 });
     await runUntil(h2, () => load(h2.store).meta.status === "DONE");
     assert.equal(sawInterruptedPrompt, true);
-    assert.equal(load(h2.store).nodes[0].respawns, 1);
+    assert.equal(load(h2.store).nodes[0].respawns, 0, "a session lost to a harness restart does not use the respawn budget");
     h2.close();
   } finally {
     rmSync(join(repoDir, ".."), { recursive: true, force: true });
@@ -785,6 +791,121 @@ test("provider errors back off, switch to the fallback model, and do not use the
   }
 });
 
+test("an unreachable provider is retried without limit and never fails the node", async () => {
+  const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
+  try {
+    setupGraph(graphDir, baseSha, [{ id: "n1", task_description: "Work", definition_of_done: "ok" }]);
+    let now = Date.parse("2026-01-01T00:00:00Z");
+    let launches = 0;
+    let online = false;
+    const runner = new FakeRunner((_id, req, task) => {
+      if (req.title === "work:n1") {
+        launches++;
+        if (online) finishWork(req, task, "x.txt");
+        else task.snap = { ...task.snap, status: "idle", turns: 1, lastStopReason: "error", result: "[provider error] Connection error.: getaddrinfo EAI_AGAIN llm.example" };
+      } else {
+        writeVerdict(req, "pass");
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      }
+    });
+    const notices: string[] = [];
+    const harness = new GraphHarness({
+      repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner, now: () => now,
+      callbacks: { onNotify: (text) => notices.push(text) },
+    });
+    await harness.step(); // launch + error
+    for (let i = 0; i < 6; i++) {
+      await harness.step(); // error -> wait
+      now += 601_000;
+      await harness.step(); // relaunch
+    }
+    const node = load(harness.store).nodes[0];
+    assert.equal(node.state, "WORKING");
+    assert.equal(node.provider_errors, 0);
+    assert.equal(node.respawns, 0);
+    assert.equal(launches, 7);
+    assert.equal(notices.length, 2, "one notice at the first error, one when the slow retry starts");
+    assert.match(notices[1], /retrying every 10 min/);
+
+    online = true;
+    await harness.step();
+    now += 601_000;
+    await runUntil(harness, () => load(harness.store).meta.status === "DONE");
+    harness.close();
+  } finally {
+    rmSync(join(repoDir, ".."), { recursive: true, force: true });
+  }
+});
+
+test("a validator that leaves criteria unverified is continued once by a second validator", async () => {
+  const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
+  try {
+    setupGraph(graphDir, baseSha, [{ id: "a", task_description: "Work", definition_of_done: "ok" }]);
+    const finding = (criterion: string, status: string) => ({ criterion, status, evidence: "evidence for " + criterion });
+    const verdict = (req: LaunchAgentRequest, statuses: string[]) =>
+      writeFileSync(join(req.env.PI_GRAPH_NODE_DIR, "verdict.json"), JSON.stringify({
+        verdict: statuses.every((x) => x === "pass") ? "pass" : "fail",
+        summary: "s",
+        findings: statuses.map((x, i) => finding("DoD " + (i + 1), x)),
+      }));
+    const rounds = [["pass", "unverified"], ["pass", "pass"]];
+    const prompts: string[] = [];
+    const runner = new FakeRunner((_id, req, task) => {
+      if (req.title === "work:a") finishWork(req, task, "a.txt");
+      else {
+        prompts.push(req.prompt);
+        verdict(req, rounds[prompts.length - 1]);
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      }
+    });
+    const failures: string[] = [];
+    const harness = new GraphHarness({
+      repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner,
+      callbacks: { onFailure: ({ prompt }) => failures.push(prompt) },
+    });
+    await runUntil(harness, () => load(harness.store).meta.status === "DONE");
+    assert.equal(prompts.length, 2);
+    assert.doesNotMatch(prompts[0], /Earlier Validation/);
+    assert.match(prompts[1], /Already verified[^]*DoD 1 — evidence for DoD 1[^]*Still to verify[^]*DoD 2/);
+    const node = load(harness.store).nodes[0];
+    assert.deepEqual(node.sessions.filter((s) => s.role === "validation").map((s) => s.outcome), ["incomplete", "pass"]);
+    assert.equal(failures.length, 0);
+    harness.close();
+  } finally {
+    rmSync(join(repoDir, ".."), { recursive: true, force: true });
+  }
+});
+
+test("unverified criteria fail the node after the one continuation, and a real fail is never continued", async () => {
+  const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
+  try {
+    setupGraph(graphDir, baseSha, [
+      { id: "a", task_description: "Work", definition_of_done: "ok" },
+      { id: "b", task_description: "Work", definition_of_done: "ok" },
+      { id: "z", input_node_ids: ["a", "b"], task_description: "Join", definition_of_done: "ok" },
+    ]);
+    const launches: Record<string, number> = { a: 0, b: 0 };
+    const runner = new FakeRunner((_id, req, task) => {
+      const [role, id] = req.title.split(":");
+      if (role === "work") finishWork(req, task, id + ".txt");
+      else {
+        launches[id]++;
+        const findings = id === "a"
+          ? [{ criterion: "DoD 1", status: "unverified", evidence: "no time" }]
+          : [{ criterion: "DoD 1", status: "fail", evidence: "wrong" }, { criterion: "DoD 2", status: "unverified", evidence: "no time" }];
+        writeFileSync(join(req.env.PI_GRAPH_NODE_DIR, "verdict.json"), JSON.stringify({ verdict: "fail", summary: "s", findings }));
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      }
+    });
+    const harness = new GraphHarness({ repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner });
+    await runUntil(harness, () => load(harness.store).nodes.filter((n) => n.state === "FAILED").length === 2);
+    assert.deepEqual(launches, { a: 2, b: 1 });
+    harness.close();
+  } finally {
+    rmSync(join(repoDir, ".."), { recursive: true, force: true });
+  }
+});
+
 test("blocked.md moves the node to NEEDS_HUMAN without validation and notifies the planner", async () => {
   const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
   try {
@@ -830,6 +951,37 @@ test("blocked.md moves the node to NEEDS_HUMAN without validation and notifies t
     assert.match(stalls[1], /internationalizationEnabled/);
     assert.match(stalls[1], /remediate a .* --human/);
     h2.close();
+  } finally {
+    rmSync(join(repoDir, ".."), { recursive: true, force: true });
+  }
+});
+
+test("accepting a blocked node lets its dependents build on its commit and the graph finish", async () => {
+  const { repoDir, graphDir, agentDir, baseSha } = makeTempRepo();
+  try {
+    setupGraph(graphDir, baseSha, [
+      { id: "a", task_description: "Work", definition_of_done: "ok" },
+      { id: "b", input_node_ids: ["a"], task_description: "Next", definition_of_done: "ok" },
+    ]);
+    const runner = new FakeRunner((_id, req, task) => {
+      if (req.title === "work:a") {
+        commitFile(req.cwd, "a.txt", "a\n", "partial a");
+        writeFileSync(join(req.env.PI_GRAPH_NODE_DIR, "blocked.md"), "DoD 5 needs another node's file\n");
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      } else if (req.title === "work:b") {
+        assert.ok(existsSync(join(req.cwd, "a.txt")), "b starts from a's accepted commit");
+        finishWork(req, task, "b.txt");
+      } else {
+        assert.equal(req.title, "validation:b");
+        writeVerdict(req, "pass");
+        task.snap = { ...task.snap, status: "idle", turns: 1 };
+      }
+    });
+    const harness = new GraphHarness({ repoDir, graphDir, cliPath: "/fake/cli.ts", agentDir, runner });
+    await runUntil(harness, () => load(harness.store).nodes[0].state === "NEEDS_HUMAN");
+    acceptNode(harness.store, "a");
+    await runUntil(harness, () => load(harness.store).meta.status === "DONE");
+    harness.close();
   } finally {
     rmSync(join(repoDir, ".."), { recursive: true, force: true });
   }

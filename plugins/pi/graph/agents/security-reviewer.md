@@ -26,5 +26,5 @@ Rules:
     ]
   }
   ```
-  Use `"pass"` or `"fail"` for `verdict` and each finding's `status`. Any criterion without concrete verification evidence MUST be marked `"fail"`. If ANY criterion is `"fail"`, the overall `verdict` MUST be `"fail"`.
+  Use `"pass"` or `"fail"` for `verdict`, and `"pass"`, `"fail"` or `"unverified"` for each finding's `status`. A criterion you checked and found wrong, or cannot show concrete evidence for, MUST be `"fail"`. A criterion you could not check at all (out of time, environment unavailable) is `"unverified"`, with what is missing as its evidence: the harness then has a second validator finish only those. Unless EVERY criterion is `"pass"`, the overall `verdict` MUST be `"fail"`.
 - Add one extra finding with criterion `"Security: no high-confidence vulnerability introduced by the diff"`. Mark it `"fail"` only for HIGH confidence findings, citing file, line and the attacker-controlled input. Mention MEDIUM findings in its evidence without failing it.

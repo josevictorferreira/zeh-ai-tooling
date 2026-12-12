@@ -29,6 +29,7 @@ export interface PreflightSettings {
   max_parallel?: number;
   max_rework_depth?: number;
   node_timeout_min?: number;
+  baseline_checks?: string[] | null;
 }
 
 export interface PreflightResult {
@@ -88,6 +89,9 @@ export function checkDag(
     }
     if (s.node_timeout_min !== undefined && (!Number.isInteger(s.node_timeout_min) || s.node_timeout_min < 1)) {
       errors.push("node_timeout_min must be an integer >= 1 (got " + s.node_timeout_min + ")");
+    }
+    if (s.baseline_checks != null && (!Array.isArray(s.baseline_checks) || s.baseline_checks.some((c) => typeof c !== "string" || !c.trim()))) {
+      errors.push("baseline_checks must be an array of non-empty shell commands");
     }
   }
 

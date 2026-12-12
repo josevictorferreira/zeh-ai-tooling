@@ -131,3 +131,35 @@ export function toolCallsSinceLastUser(sessionFile: string | null | undefined): 
   }
   return count;
 }
+
+/** Text of the latest assistant message that has any, e.g. to brief the session that replaces it. */
+export function lastAssistantText(sessionFile: string | null | undefined): string | undefined {
+  if (!sessionFile || !existsSync(sessionFile)) return undefined;
+  let raw: string;
+  try {
+    raw = readFileSync(sessionFile, "utf8");
+  } catch {
+    return undefined;
+  }
+  const lines = raw.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].trim()) continue;
+    try {
+      const entry = JSON.parse(lines[i]) as {
+        type?: string;
+        message?: { role?: string; content?: string | Array<{ type?: string; text?: string }> };
+      };
+      if (entry.type !== "message" || entry.message?.role !== "assistant") continue;
+      const content = entry.message.content;
+      const text = typeof content === "string"
+        ? content
+        : Array.isArray(content)
+          ? content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n")
+          : "";
+      if (text.trim()) return text.trim();
+    } catch {
+      // skip malformed or partial trailing line
+    }
+  }
+  return undefined;
+}
