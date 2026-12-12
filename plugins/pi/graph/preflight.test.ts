@@ -198,6 +198,14 @@ test("checkDag rejects DoDs that mention handoff.md, validation_only nodes witho
   assert.ok(res.errors.some((e) => e.includes("locks must be an array")));
 });
 
+test("checkDag accepts a validation_only remediation of a node without inputs", () => {
+  const res = checkDag([
+    { id: "a", task_description: "t", definition_of_done: "d", remediated_by: "a-recheck" },
+    { id: "a-recheck", task_description: "t", definition_of_done: "d", validation_only: true, remediates: "a" },
+  ]);
+  assert.deepEqual(res.errors, []);
+});
+
 test("checkDag limits research nodes to one input, requires a dependent, and excludes validation_only", () => {
   const res = checkDag([
     { id: "a", task_description: "t", definition_of_done: "ok" },

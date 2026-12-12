@@ -17,6 +17,7 @@ export interface PreflightNode {
   definition_of_done: string;
   work_agent?: string;
   validator_agent?: string;
+  remediates?: string | null;
   remediated_by?: string | null;
   max_rework_depth?: number;
   validation_only?: boolean;
@@ -126,7 +127,8 @@ export function checkDag(
         errors.push("node \"" + n.id + "\" locks must be an array of non-empty strings");
       }
     }
-    if (n.validation_only && (n.input_node_ids ?? []).length === 0) {
+    // a remediation node re-checks the failed node's commit, so it needs no inputs
+    if (n.validation_only && !n.remediates && (n.input_node_ids ?? []).length === 0) {
       errors.push("node \"" + n.id + "\" is validation_only but has no input_node_ids (nothing to validate)");
     }
     if (n.research && n.validation_only) {
