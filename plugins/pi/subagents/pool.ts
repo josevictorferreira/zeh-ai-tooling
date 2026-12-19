@@ -1,7 +1,7 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { isTerminal, type TaskRecord } from "./state.ts";
+import { isTerminal, registryDir, type TaskRecord } from "./state.ts";
 
 // Machine-wide caps on how many subagents may use each model at once, from
 // `subagents.models` in ~/.pi/agent/settings.json:
@@ -67,7 +67,7 @@ export function holdsSlot(record: TaskRecord, panes: Set<string>, now = Date.now
 /** Open subagents per model across every directory and root on this machine. */
 export async function countOpenByModel(panes: Set<string>): Promise<Map<string, number>> {
   const counts = new Map<string, number>();
-  const base = join(getAgentDir(), "subagents");
+  const base = registryDir();
   for (const taskDir of await taskDirs(base)) {
     let names: string[];
     try {

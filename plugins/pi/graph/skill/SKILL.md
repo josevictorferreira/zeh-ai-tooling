@@ -71,6 +71,9 @@ rewires downstream inputs from `failed-id` to `R`, increments `rework_depth`).
   It may also set `"validation_only": true` (default `false`, even when the failed node was validation-only):
   use it when nothing needs fixing and only the check must run again, e.g. the user changed the DoD
   after a spec failure. Leave it out when code has to change, so a builder runs first.
+  A builder fix for a failed validation-only check replaces that check downstream, so the check would
+  never run again: the CLI keeps the check's `validator_agent` (it refuses another one) and appends the
+  check's Definition of Done to the fix's. Write the fix's own DoD for the defect only.
   Name the remediation after the original node, not the previous fix: `p3-fix1`, `p3-fix2`, not `p3-fix1-fix2`.
 
 ```sh
@@ -200,9 +203,10 @@ Most stalled graphs stall on a defect in the plan, not in the code. Before telli
 3. **Does any DoD item need a change in a file another node owns?** Either give this node that file explicitly, or move the item to the owning node. "Exits cleanly on SIGTERM" is a property of the program, not of the Containerfile that wraps it.
 4. **Does the environment the task prescribes reach what the DoD checks?** A flag that disables auth also removes the screens behind it; a DoD that opens an external URL depends on that host being up. Check the code path, and keep third-party availability out of pass/fail criteria.
 5. **Does it contradict a scope limit?** "Only file X changes" plus "lint exits 0" fails when lint is already red elsewhere; that is what `baseline_checks` catches.
-6. **Is every live check owned by a QA validator and sized to its time box?** A validator that must load multi-gigabyte images or rebuild from scratch will run out of time; say in the task what is already built and may be reused.
+6. **Is every live check owned by a QA validator and sized to its time box?** A validator that must load multi-gigabyte images or rebuild from scratch will run out of time; say in the task what is already built and may be reused. No single command a node needs may take more than a sixth of `node_timeout_min` in the foreground: say in the task that slow builds run in the background with a log.
+7. **Does the host have what the live checks consume?** Measure it now, not during the run: free disk for images and volumes (`df`), GPU memory other processes already hold (`nvidia-smi` / `rocm-smi`), ports in use, RAM. Put each precondition the graph depends on in `settings.baseline_checks` as a command that fails when it is not met (e.g. `test $(df --output=avail -BG / | tail -1 | tr -dc 0-9) -ge 80`), so `/graph-start` refuses instead of a node blocking halfway.
 
-For a graph of more than a few nodes, hand the draft and `plan.md` to an `oracle` subagent with these six questions and resolve what it reports before the user sees the topology.
+For a graph of more than a few nodes, hand the draft and `plan.md` to an `oracle` subagent with these seven questions and resolve what it reports before the user sees the topology. Ask it to put its findings first as a numbered list of concrete edits (old text → new text) and to write any longer analysis to a file under `/tmp` and give you the path: a report that runs into the output limit loses its recommendations, which come last.
 
 ### Standing decisions
 

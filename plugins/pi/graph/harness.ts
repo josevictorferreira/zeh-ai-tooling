@@ -7,11 +7,12 @@ import { checkFindings } from "./findings.ts";
 import {
   addWorktree,
   checkTreeAtCommit,
-  defaultAgentDir,
+  defaultStateDir,
   diffStat,
   isAncestor,
   isMergeInProgress,
   isMergeResolved,
+  isUsableWorktree,
   mergeInputs,
   removeWorktree,
   resetCleanToCommit,
@@ -81,6 +82,10 @@ const NETWORK_ERROR_RE = /EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ECONNRESET|EHOSTUNREA
 /** Wait between relaunches during an outage once PROVIDER_BACKOFF_MS is used up; these never fail the node. */
 const NETWORK_RETRY_MS = 600_000;
 const USAGE_REFRESH_MS = 60_000;
+/** Consecutive polls a session must look dead before it is respawned (one bad tmux answer is not a death). */
+const DEATH_CONFIRM_POLLS = 3;
+/** How often a running node's worktree is checked for lost git metadata. */
+const WORKTREE_CHECK_MS = 60_000;
 const CLEANUP_TIMEOUT_MS = 60_000;
 
 export type { UsageTotals };
@@ -135,7 +140,7 @@ export interface HarnessOptions {
   graphDir: string;
   cliPath: string;
   nodeBin?: string;
-  agentDir?: string;
+  stateDir?: string;
   /** Parent of per-node scratch directories; defaults to `<tmpdir>/pi-graph`. */
   scratchRoot?: string;
   runner: GraphRunner;
@@ -176,7 +181,7 @@ export class GraphHarness {
   readonly graphDir: string;
   readonly cliPath: string;
   readonly nodeBin: string;
-  readonly agentDir: string;
+  readonly stateDir: string;
   readonly scratchRoot: string;
   readonly store: Store;
   private readonly runner: GraphRunner;
@@ -207,13 +212,18 @@ export class GraphHarness {
   private networkErrors = new Map<string, number>();
   /** True until the first step ends: sessions found dead then died with the previous harness. */
   private firstStep = true;
+  /** Polls in a row a session looked dead, keyed by session id. */
+  private deadPolls = new Map<string, number>();
+  /** Session whose pane could not be confirmed closed, keyed by node: no relaunch until it is. */
+  private unclosed = new Map<string, string>();
+  private worktreeCheckedAt = new Map<string, number>();
 
   constructor(opts: HarnessOptions) {
     this.repoDir = opts.repoDir;
     this.graphDir = opts.graphDir;
     this.cliPath = opts.cliPath;
     this.nodeBin = opts.nodeBin ?? process.execPath;
-    this.agentDir = opts.agentDir ?? defaultAgentDir();
+    this.stateDir = opts.stateDir ?? defaultStateDir();
     this.scratchRoot = opts.scratchRoot ?? join(tmpdir(), "pi-graph");
     this.runner = opts.runner;
     this.callbacks = opts.callbacks ?? {};
@@ -310,6 +320,18 @@ export class GraphHarness {
 
   async step(): Promise<void> {
     if (this.stepping || this.stopped) return;
+    try {
+      await this.stepOnce();
+    } catch (err) {
+      // the loop runs from a timer: a rejection here would be unhandled and take pi down with it
+      this.stepping = false;
+      this.firstStep = false;
+      this.event("harness-error", undefined, { error: errorText(err).slice(0, 600) });
+      this.callbacks.onNotify?.("Graph harness error (will retry next tick): " + firstLine(errorText(err), 200), "error");
+    }
+  }
+
+  private async stepOnce(): Promise<void> {
     this.stepping = true;
     try {
       let snap = load(this.store);
@@ -445,10 +467,28 @@ export class GraphHarness {
   private async closeAgent(sessionId: string, nodeId: string): Promise<void> {
     try {
       await this.runner.close(sessionId);
-    } catch {
-      // ignore
+    } catch (err) {
+      // the pane may still be running: launchRole waits for it rather than start a second session beside it
+      this.unclosed.set(nodeId, sessionId);
+      this.event("close-failed", nodeId, { session: sessionId, error: firstLine(errorText(err), 300) });
     }
+    this.deadPolls.delete(sessionId);
+    this.worktreeCheckedAt.delete(nodeId);
     await this.runCleanup(nodeId);
+  }
+
+  /** Retry closing a session whose pane could not be confirmed gone; true once nothing is left running. */
+  private async closeLeftover(nodeId: string): Promise<boolean> {
+    const sessionId = this.unclosed.get(nodeId);
+    if (!sessionId) return true;
+    try {
+      await this.runner.close(sessionId);
+    } catch {
+      return false;
+    }
+    this.unclosed.delete(nodeId);
+    this.event("close-confirmed", nodeId, { session: sessionId });
+    return true;
   }
 
   /** Close the pane, run cleanup, and record the session's outcome, reason, file and usage. */
@@ -519,7 +559,13 @@ export class GraphHarness {
   private async nudge(nodeId: string, sessionId: string, agent: AgentSnapshot, message: string): Promise<void> {
     this.nudges.set(sessionId, (this.nudges.get(sessionId) ?? 0) + 1);
     this.handledTurns.set(sessionId, agent.turns);
-    this.event("nudge", nodeId, { session: sessionId, message: firstLine(message, 200) });
+    // the reasons are the "- " lines; the header alone says nothing in the log
+    const reasons = message.split("\n").filter((l) => l.startsWith("- ")).map((l) => l.slice(2, 300));
+    this.event("nudge", nodeId, {
+      session: sessionId,
+      message: firstLine(message, 200),
+      ...(reasons.length > 0 ? { reasons } : {}),
+    });
     await this.runner.send(sessionId, message);
   }
 
@@ -547,7 +593,7 @@ export class GraphHarness {
           if (head !== node.start_sha && isAncestor(node.worktree_path, node.start_sha, head)) commitSha = head;
         }
       }
-      removeWorktree(this.repoDir, node.worktree_path);
+      this.removeNodeWorktree(node.id, node.worktree_path);
     }
     transition(this.store, node.id, from, "FAILED", {
       failure_phase: phase,
@@ -560,6 +606,11 @@ export class GraphHarness {
       completed_at: this.nowIso(),
     });
     this.event("failed", node.id, { phase, from, reason, commit: commitSha ?? undefined });
+  }
+
+  private removeNodeWorktree(nodeId: string, wt: string): void {
+    const error = removeWorktree(this.repoDir, wt);
+    if (error) this.event("worktree-remove-failed", nodeId, { path: wt, error: firstLine(error, 300) });
   }
 
   private emitFailure(node: NodeWithSessions, snap: GraphSnapshot): void {
@@ -626,6 +677,16 @@ export class GraphHarness {
     role: SessionRole,
     opts?: LaunchRoleOptions,
   ): Promise<void> {
+    if (!(await this.closeLeftover(node.id))) {
+      // the previous session's pane may still be working in this worktree: try again on a later tick
+      if (!this.deferredLaunches.has(node.id)) this.event("close-wait", node.id, { role, session: this.unclosed.get(node.id) });
+      this.deferredLaunches.set(node.id, { role, opts });
+      patchNode(this.store, node.id, {
+        active_session_id: null,
+        retry_after: new Date(this.now() + POOL_RETRY_MS).toISOString(),
+      });
+      return;
+    }
     const wt = node.worktree_path!;
     const upstreamHandoffs = this.collectUpstreamHandoffs(node, snap);
     const nDir = this.nodeDir(node.id);
@@ -638,6 +699,7 @@ export class GraphHarness {
       scratchDir: scratch,
       cleanupPath: this.cleanupPath(node.id),
       allowedSideEffects: snap.meta.allowed_side_effects,
+      timeBudgetMin: snap.meta.node_timeout_min,
     };
     const goal = snap.meta.summary?.trim() || snap.meta.goal;
     // after a harness restart the in-memory note is gone: fall back to the dead session's transcript
@@ -843,7 +905,7 @@ export class GraphHarness {
     const state = node.state as ActiveState;
     let wt;
     try {
-      wt = addWorktree(this.repoDir, snap.meta.id, node.id, ref, { agentDir: this.agentDir });
+      wt = addWorktree(this.repoDir, snap.meta.id, node.id, ref, { stateDir: this.stateDir });
     } catch (err) {
       await this.failNode(node, state, "crash", errorText(err));
       return;
@@ -940,15 +1002,17 @@ export class GraphHarness {
 
   /** Bring back a node with no active session: reuse its worktree, or recreate it first. */
   private async recoverNode(node: NodeRecord, snap: GraphSnapshot): Promise<void> {
-    if (node.worktree_path && existsSync(node.worktree_path) && !node.setup_started_at) {
+    const usable = node.worktree_path ? isUsableWorktree(node.worktree_path) : false;
+    if (usable && !node.setup_started_at) {
       await this.launchRecovery(node, snap);
       return;
     }
-    if (node.setup_started_at) {
-      // the harness restarted while worktree_setup was running: redo it from scratch
-      if (node.worktree_path && existsSync(node.worktree_path)) removeWorktree(this.repoDir, node.worktree_path);
-      patchNode(this.store, node.id, { setup_started_at: null });
+    if (node.worktree_path && existsSync(node.worktree_path)) {
+      // setup interrupted by a restart, or git metadata lost (pruned admin dir): rebuild from the branch
+      if (!usable) this.event("worktree-broken", node.id, { path: node.worktree_path });
+      this.removeNodeWorktree(node.id, node.worktree_path);
     }
+    if (node.setup_started_at) patchNode(this.store, node.id, { setup_started_at: null });
     const ref =
       node.branch_name ??
       (node.state === "VALIDATING" ? node.commit_sha : node.start_sha) ??
@@ -961,15 +1025,22 @@ export class GraphHarness {
     snap: GraphSnapshot,
     role: SessionRole,
     reason: string,
-    opts?: { lastMessage?: string; providerError?: boolean; model?: string | null; harnessRestart?: boolean },
+    opts?: {
+      lastMessage?: string;
+      providerError?: boolean;
+      model?: string | null;
+      harnessRestart?: boolean;
+      /** Lost to the host (e.g. the worktree's git metadata vanished), not to the session. */
+      environment?: boolean;
+    },
   ): Promise<void> {
     if (opts?.lastMessage) this.interruptNotes.set(node.id, opts.lastMessage);
     const state = node.state as ActiveState;
 
-    if (opts?.harnessRestart) {
-      // the session died with the previous harness, not through any fault of the node: no respawn budget used
+    if (opts?.harnessRestart || opts?.environment) {
+      // not through any fault of the node: no respawn budget used
       patchNode(this.store, node.id, { active_session_id: null });
-      this.event("respawn", node.id, { reason, harness_restart: true });
+      this.event("respawn", node.id, opts.harnessRestart ? { reason, harness_restart: true } : { reason, environment: true });
       await this.recoverNode(loadNode(this.store, node.id)!, snap);
       return;
     }
@@ -1137,6 +1208,8 @@ export class GraphHarness {
 
     // Still starting or actively running
     if (agent && (agent.status === "starting" || (agent.status === "running" && agent.paneAlive))) {
+      this.deadPolls.delete(sessionId);
+      if (await this.checkWorktreeHealth(node, snap, sessionId, agent, activeSession, role)) return true;
       return touched;
     }
 
@@ -1169,15 +1242,52 @@ export class GraphHarness {
 
     // Waiting for a nudged session to start/complete its next turn
     if (agent && agent.status === "idle" && agent.paneAlive && agent.turns <= prevTurns) {
+      this.deadPolls.delete(sessionId);
       return touched;
     }
 
-    // Crashed / exited / pane vanished -> heartbeat case 4 (respawn)
+    // Crashed / exited / pane vanished -> heartbeat case 4 (respawn), once it has looked dead for a few polls
+    // (a session found dead by a fresh harness died with the previous one: no need to wait)
+    const restartLoss = !agent && this.firstStep;
+    if (!restartLoss) {
+      const polls = (this.deadPolls.get(sessionId) ?? 0) + 1;
+      this.deadPolls.set(sessionId, polls);
+      if (polls < DEATH_CONFIRM_POLLS) return touched;
+    }
+    this.deadPolls.delete(sessionId);
     const reason = agent ? "subagent " + agent.status + " unexpectedly (pane " + (agent.paneAlive ? "alive" : "gone") + ")" : "subagent task record vanished";
     await this.endSession(node.id, sessionId, agent, activeSession, "crash", reason);
     await this.respawnOrFail(loadNode(this.store, node.id)!, snap, role, reason, {
       lastMessage: agent?.result,
-      harnessRestart: !agent && this.firstStep,
+      harnessRestart: restartLoss,
+    });
+    return true;
+  }
+
+  /**
+   * A worktree whose git metadata vanished (pruned admin dir after its files
+   * were moved away and back) cannot be committed in or verified: stop the
+   * session now instead of letting it work blind until it ends.
+   */
+  private async checkWorktreeHealth(
+    node: NodeWithSessions,
+    snap: GraphSnapshot,
+    sessionId: string,
+    agent: AgentSnapshot,
+    session: SessionRecord | undefined,
+    role: SessionRole,
+  ): Promise<boolean> {
+    const wt = node.worktree_path;
+    if (!wt) return false;
+    const last = this.worktreeCheckedAt.get(node.id);
+    if (last !== undefined && this.now() - last < WORKTREE_CHECK_MS) return false;
+    this.worktreeCheckedAt.set(node.id, this.now());
+    if (isUsableWorktree(wt)) return false;
+    const reason = "worktree lost its git metadata (" + wt + ")";
+    await this.endSession(node.id, sessionId, agent, session, "crash", reason);
+    await this.respawnOrFail(loadNode(this.store, node.id)!, snap, role, reason, {
+      lastMessage: agent.result,
+      environment: true,
     });
     return true;
   }
@@ -1236,7 +1346,7 @@ export class GraphHarness {
       let commitSha = node.commit_sha;
       if (existsSync(wt)) {
         if (!node.research) commitSha = wipCommitIfDirty(wt, node.id) ?? revParse(wt, "HEAD");
-        removeWorktree(this.repoDir, wt);
+        this.removeNodeWorktree(node.id, wt);
       }
       transition(this.store, node.id, "WORKING", "FAILED", {
         failure_phase: "blocked",
@@ -1343,7 +1453,7 @@ export class GraphHarness {
     }
 
     // research changes no code: downstream nodes build on the tree it started from
-    if (existsSync(wt)) removeWorktree(this.repoDir, wt);
+    if (existsSync(wt)) this.removeNodeWorktree(node.id, wt);
     transition(this.store, node.id, "WORKING", "DONE", {
       commit_sha: node.start_sha,
       active_session_id: null,
@@ -1361,6 +1471,16 @@ export class GraphHarness {
     const sessionId = node.active_session_id!;
     const sessionFile = agent.sessionFile ?? session?.session_file;
     const wt = node.worktree_path!;
+
+    if (!isUsableWorktree(wt)) {
+      const reason = "worktree lost its git metadata (" + wt + ")";
+      await this.endSession(node.id, sessionId, agent, session, "crash", reason);
+      await this.respawnOrFail(loadNode(this.store, node.id)!, snap, "validation", reason, {
+        lastMessage: agent.result,
+        environment: true,
+      });
+      return;
+    }
 
     // Ground truth tree check: validator MUST NOT modify HEAD or leave dirty tree (§3.8)
     const treeCheck = checkTreeAtCommit(wt, node.commit_sha!);
@@ -1414,7 +1534,7 @@ export class GraphHarness {
 
     if (passed) {
       if (existsSync(wt)) {
-        removeWorktree(this.repoDir, wt);
+        this.removeNodeWorktree(node.id, wt);
       }
       transition(this.store, node.id, "VALIDATING", "DONE", {
         verdict_path: verdictPath,

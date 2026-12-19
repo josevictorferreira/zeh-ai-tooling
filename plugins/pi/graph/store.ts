@@ -792,6 +792,24 @@ export function remediate(
     const workModel = spec.work_model !== undefined ? spec.work_model : failed.work_model;
     const validatorModel = spec.validator_model !== undefined ? spec.validator_model : failed.validator_model;
 
+    // A builder fix for a failed validation-only check takes the check's place
+    // downstream, so the check would never run again: its validator re-verifies
+    // the check's items along with the fix.
+    const replacesCheck = failed.validation_only && spec.validation_only !== true;
+    if (replacesCheck && validatorAgent !== failed.validator_agent) {
+      throw new Error(
+        "\"" + failedId + "\" is a validation-only " + failed.validator_agent + " check; a fix node replaces it downstream, so its " +
+          "validator_agent must stay \"" + failed.validator_agent + "\" to re-run that check (got \"" + validatorAgent + "\"). " +
+          "Omit validator_agent, or make this remediation validation_only.",
+      );
+    }
+    const checkDod = failed.definition_of_done.trim();
+    const definitionOfDone =
+      replacesCheck && !spec.definition_of_done.includes(checkDod)
+        ? spec.definition_of_done.trimEnd() +
+          "\n\nAlso re-verify every item of the check this node replaces (" + failedId + "):\n" + checkDod
+        : spec.definition_of_done;
+
     if (failed.remediated_by !== null) {
       if (failed.remediated_by === spec.id) {
         const existingRow = store.db.prepare("SELECT * FROM nodes WHERE id = ?").get(spec.id) as Record<string, unknown> | undefined;
@@ -800,7 +818,7 @@ export function remediate(
           if (
             existing.remediates === failedId &&
             existing.task_description === spec.task_description &&
-            existing.definition_of_done === spec.definition_of_done &&
+            existing.definition_of_done === definitionOfDone &&
             existing.work_agent === workAgent &&
             existing.validator_agent === validatorAgent &&
             existing.work_model === workModel &&
@@ -851,7 +869,7 @@ export function remediate(
         spec.id,
         JSON.stringify(failed.input_node_ids),
         spec.task_description,
-        spec.definition_of_done,
+        definitionOfDone,
         workAgent,
         validatorAgent,
         workModel,

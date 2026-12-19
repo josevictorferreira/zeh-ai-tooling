@@ -48,17 +48,47 @@ export function cwdSlug(cwd: string): string {
   return resolve(cwd).replace(/[^A-Za-z0-9]/g, "-");
 }
 
-export function defaultAgentDir(): string {
-  return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+/**
+ * Root of the graph's runtime state (worktrees live under `<root>/graph/`).
+ * Kept out of `~/.pi/agent`, which a Nix rebuild moves aside and re-copies:
+ * a worktree caught in that window disappears under a running session.
+ */
+export function defaultStateDir(): string {
+  return (
+    process.env.PI_STATE_DIR ||
+    join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "pi")
+  );
 }
 
 export function worktreePath(
   repoDir: string,
   graphId: string,
   nodeId: string,
-  agentDir = defaultAgentDir(),
+  stateDir = defaultStateDir(),
 ): string {
-  return join(agentDir, "graph", cwdSlug(repoDir), graphId, nodeId);
+  return join(stateDir, "graph", cwdSlug(repoDir), graphId, nodeId);
+}
+
+function escapeRe(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// git subcommands that change refs, the index or files (read-only uses such as
+// `branch --contains`, `stash list` or `worktree list` stay allowed)
+const GIT_WRITE =
+  "\\bgit\\b[^|;&\\n]*?\\s(?:reset|checkout|switch|restore|commit|merge|rebase|clean|add|rm|mv|cherry-pick|revert|am|apply|update-ref|update-index|push|pull|" +
+  "stash(?!\\s+(?:list|show))|worktree\\s+(?:add|remove|prune|move|repair)|branch\\s+-[dDmMfc])\\b";
+
+/**
+ * Matches a shell command that runs a writing git command against the user's
+ * own checkout (`cd <repo> && git reset`, `git -C <repo> commit`,
+ * `GIT_DIR=<repo>/.git ...`). Subagents work in their worktree; the checkout is
+ * the user's and must never change under them.
+ */
+export function mainCheckoutGitWritePattern(repoDir: string): RegExp {
+  // the repo itself (or its .git), not a path below it such as .agents/graphs/...
+  const repo = escapeRe(resolve(repoDir)) + "(?:/\\.git)?/?(?=[\\s'\";&|)]|$)";
+  return new RegExp("(?=[\\s\\S]*" + repo + ")(?=[\\s\\S]*" + GIT_WRITE + ")");
 }
 
 export function branchName(graphId: string, nodeId: string): string {
@@ -188,9 +218,9 @@ export function addWorktree(
   graphId: string,
   nodeId: string,
   baseSha: string,
-  opts?: { agentDir?: string },
+  opts?: { stateDir?: string },
 ): WorktreeInfo {
-  const wtPath = worktreePath(repoDir, graphId, nodeId, opts?.agentDir);
+  const wtPath = worktreePath(repoDir, graphId, nodeId, opts?.stateDir);
   const branch = branchName(graphId, nodeId);
   mkdirSync(dirname(wtPath), { recursive: true });
 
@@ -258,7 +288,7 @@ export function createWorktree(
   graphId: string,
   nodeId: string,
   baseSha: string,
-  opts?: { setupCmd?: string | null; agentDir?: string },
+  opts?: { setupCmd?: string | null; stateDir?: string },
 ): WorktreeInfo {
   const wt = addWorktree(repoDir, graphId, nodeId, baseSha, opts);
 
@@ -381,14 +411,26 @@ export function wipCommitIfDirty(worktreeDir: string, nodeId: string): string | 
   return revParse(worktreeDir, "HEAD");
 }
 
+/**
+ * Never throws: returns an error text when the directory could not be deleted
+ * (e.g. files a rootless container wrote under a sub-uid), so a cleanup
+ * failure cannot take down the harness.
+ */
 export function removeWorktree(
   repoDir: string,
   wtPath: string,
   opts?: { deleteBranch?: string },
-): void {
+): string | undefined {
   runGit(repoDir, ["worktree", "remove", "--force", wtPath]);
+  let error: string | undefined;
   if (existsSync(wtPath)) {
-    rmSync(wtPath, { recursive: true, force: true });
+    try {
+      rmSync(wtPath, { recursive: true, force: true });
+    } catch (err) {
+      // container-owned files can only be removed from inside the user namespace
+      spawnSync("podman", ["unshare", "rm", "-rf", wtPath], { stdio: "ignore" });
+      if (existsSync(wtPath)) error = err instanceof Error ? err.message : String(err);
+    }
   }
   runGit(repoDir, ["worktree", "prune"]);
   if (opts?.deleteBranch) {
@@ -402,6 +444,13 @@ export function removeWorktree(
   } catch {
     // ignore cleanup race
   }
+  return error;
+}
+
+/** True when `wtPath` is a git work tree whose HEAD resolves (its admin dir was not pruned). */
+export function isUsableWorktree(wtPath: string): boolean {
+  if (!existsSync(wtPath)) return false;
+  return runGit(wtPath, ["rev-parse", "--verify", "-q", "HEAD"]).ok;
 }
 
 export function setResultBranch(

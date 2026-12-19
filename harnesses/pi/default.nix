@@ -278,10 +278,11 @@ let
               # leaving the sentinel stale so the install loop never reinstalls them.
               "npm"
               "git"
-              # Runtime state of the subagents and graph extensions: the subagent task
-              # registry (and user agent overrides), and every graph node's git
-              # worktree. A rebuild during a graph run used to drop the registry, so
-              # the harness took a live validator for crashed and started a second one.
+              # User agent overrides (subagents/<type>.md), and worktrees of graphs
+              # started before the extensions moved their runtime state (task
+              # registry, node worktrees) to $XDG_STATE_HOME/pi: preserve copies
+              # back after the move, so a rebuild mid-run still left a window in
+              # which live state vanished.
               "subagents"
               "graph"
               # pi's per-project trust decisions.

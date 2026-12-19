@@ -76,6 +76,8 @@ export interface NodeContext {
   scratchDir?: string;
   cleanupPath?: string;
   allowedSideEffects?: string | null;
+  /** The session's time budget (graph `node_timeout_min`). */
+  timeBudgetMin?: number;
 }
 
 function contextSection(ctx: NodeContext | undefined): string[] {
@@ -94,6 +96,13 @@ function contextSection(ctx: NodeContext | undefined): string[] {
   lines.push(
     "- **Long commands:** give every `bash` call that runs tests, builds or servers a `timeout`, and wrap test runs in `timeout <seconds>` so a hang ends instead of eating your time budget. Never search from `/` or `$HOME` (`find /`, `rg ~`): look in the worktree and its `node_modules`, or ask the package manager.",
   );
+  if (ctx.timeBudgetMin) {
+    const cap = Math.max(5, Math.floor(ctx.timeBudgetMin / 6));
+    lines.push(
+      "- **Time budget:** this session is stopped after " + ctx.timeBudgetMin + " minutes. No single foreground command may run longer than " + cap +
+        " minutes: start anything slower (image builds, `make up`, full end-to-end runs) in the background with its output in a log under the scratch directory (`nohup <cmd> > <log> 2>&1 &`, plus its stop command in the cleanup hook), then check the log with short calls so you can react to a failure early.",
+    );
+  }
   lines.push(
     "- **Allowed external side effects:** " +
       (ctx.allowedSideEffects && ctx.allowedSideEffects.trim()
@@ -188,7 +197,7 @@ export function buildKickoffPrompt(opts: {
     "",
     "## Workflow",
     opts.referencedDocs && opts.referencedDocs.length > 0
-      ? "1. The goal references " + opts.referencedDocs.map((d) => "`" + d + "`").join(", ") + ". Read them first. If they already settle the design and a checkable Definition of Done, do NOT brainstorm: list any open questions in one message, then base `" + planPath + "` on them. Otherwise load and follow the `brainstorming` skill for what they leave open (honoring the two overrides above)."
+      ? "1. The goal references " + opts.referencedDocs.map((d) => "`" + d + "`").join(", ") + ". Read them first. If they already settle the design and a checkable Definition of Done, do NOT brainstorm and do NOT ask about scope: the user refined them before calling you. Cover everything they describe, decide what they leave to judgement yourself, record each such call under `## Decisions`, and base `" + planPath + "` on them; the only questions before the draft are ones where the documents contradict themselves or the environment makes an item impossible. Otherwise load and follow the `brainstorming` skill for what they leave open (honoring the two overrides above)."
       : "1. Load and follow the `brainstorming` skill to resolve ambiguities and agree an explicit, testable Definition of Done with the user (honoring the two overrides above).",
     "2. Write `" + planPath + "` with these exact fixed sections (describe WHAT is built and HOW it is accepted — no graph topology, agents, or models):",
     "   - `## Goal`",

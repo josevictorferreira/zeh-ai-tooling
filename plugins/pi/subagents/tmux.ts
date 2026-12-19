@@ -125,10 +125,21 @@ export async function renameSession(exec: Exec, root: string, name: string): Pro
 }
 
 /** Ids of every pane alive on the server (pane ids are unique server-wide). */
-export async function livePanes(exec: Exec): Promise<Set<string>> {
+/**
+ * Every live pane id, an empty set when no tmux server runs, or undefined when
+ * tmux could not answer (timeout under load, transient error). Callers that
+ * act on a missing pane must treat undefined as "unknown", not "gone".
+ */
+export async function listPanes(exec: Exec): Promise<Set<string> | undefined> {
   const result = await exec("tmux", ["list-panes", "-a", "-F", "#{pane_id}"], { timeout: TIMEOUT });
-  if (result.code !== 0) return new Set();
+  if (result.code !== 0) {
+    return /no server running|error connecting/i.test(result.stderr) ? new Set() : undefined;
+  }
   return new Set(result.stdout.split("\n").map((l) => l.trim()).filter(Boolean));
+}
+
+export async function livePanes(exec: Exec): Promise<Set<string>> {
+  return (await listPanes(exec)) ?? new Set();
 }
 
 export async function killPane(exec: Exec, paneId: string): Promise<void> {

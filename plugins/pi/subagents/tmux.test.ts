@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { paneName, spawnPane, type Exec } from "./tmux.ts";
+import { listPanes, paneName, spawnPane, type Exec } from "./tmux.ts";
 
 test("paneName keeps the first three words in snake_case", () => {
   assert.equal(paneName("Find auth middleware usage"), "find_auth_middleware");
@@ -56,4 +56,12 @@ test("spawnPane creates a tagged session when the launcher is outside tmux", asy
   assert.equal(result.session, "pi-demo");
   assert.ok(calls.some((c) => c[0] === "new-session" && c.includes("pi-demo")));
   assert.ok(calls.some((c) => c[0] === "set-option" && c.includes("@pi_root")));
+});
+
+test("listPanes tells an unanswered tmux apart from one with no panes", async () => {
+  const answer = (code: number, stdout: string, stderr: string, killed = false): Exec =>
+    async () => ({ stdout, stderr, code, killed });
+  assert.deepEqual(await listPanes(answer(0, "%1\n%2\n", "")), new Set(["%1", "%2"]));
+  assert.deepEqual(await listPanes(answer(1, "", "no server running on /tmp/tmux-1000/default")), new Set());
+  assert.equal(await listPanes(answer(-1, "", "", true)), undefined, "a timeout is unknown, not empty");
 });

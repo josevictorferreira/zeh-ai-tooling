@@ -1,6 +1,6 @@
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 // Task registry shared by a root Pi session and every subagent it (transitively)
@@ -53,8 +53,17 @@ export function cwdSlug(cwd: string): string {
   return cwd.replace(/[^A-Za-z0-9]/g, "-");
 }
 
+/**
+ * Root of the task registry. Kept out of `~/.pi/agent`, which a Nix rebuild
+ * moves aside and re-copies: records caught in that window vanish under live
+ * children. User type overrides stay in `<agentDir>/subagents/<type>.md`.
+ */
+export function registryDir(): string {
+  return join(process.env.PI_STATE_DIR || join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "pi"), "subagents");
+}
+
 export function cwdDir(cwd: string): string {
-  return join(getAgentDir(), "subagents", cwdSlug(cwd));
+  return join(registryDir(), cwdSlug(cwd));
 }
 
 export function rootDir(cwd: string, rootSessionId: string): string {

@@ -15,7 +15,7 @@ import {
   updateTask,
   type TaskRecord,
 } from "./state";
-import { findSession, killSessionIfEmpty, livePanes, paneSession, renameSession, shellQuote, type Exec } from "./tmux";
+import { findSession, killSessionIfEmpty, listPanes, paneSession, renameSession, shellQuote, type Exec } from "./tmux";
 import { BUILTIN_TYPES, describeType } from "./types";
 
 // Subagents: delegate work to separate interactive `pi` processes in tmux
@@ -100,14 +100,15 @@ export default function (pi: ExtensionAPI) {
   }
 
   /** A task's turn or exit that has not been handed back yet; marks it handed. */
-  async function takeReady(cwd: string, root: string, t: TaskRecord, panes: Set<string>): Promise<Ready | undefined> {
+  /** `panes` undefined: tmux did not answer, so a missing pane proves nothing this time. */
+  async function takeReady(cwd: string, root: string, t: TaskRecord, panes: Set<string> | undefined): Promise<Ready | undefined> {
     const last = handed.get(t.id) ?? 0;
     if (t.status === "idle" && t.turns > last) {
       handed.set(t.id, t.turns);
       sent.delete(t.id);
       return { task: t, note: "finished turn " + t.turns, fresh: true };
     }
-    if (t.paneId && !panes.has(t.paneId)) {
+    if (t.paneId && panes && !panes.has(t.paneId)) {
       const everHanded = handed.has(t.id);
       const updated = (await updateTask(cwd, root, t.id, { status: "exited" })) ?? { ...t, status: "exited" as const };
       handed.set(t.id, updated.turns);
@@ -163,7 +164,7 @@ export default function (pi: ExtensionAPI) {
         next = undefined;
         return;
       }
-      const panes = await livePanes(exec);
+      const panes = await listPanes(exec);
       for (const t of tasks) {
         if (waited.has(t.id)) continue; // subagent_wait returns it instead
         const ready = await takeReady(stateCwd, root, t, panes);
@@ -317,7 +318,7 @@ export default function (pi: ExtensionAPI) {
       const deadline = Date.now() + (params.timeoutSeconds ?? WAIT_DEFAULT_S) * 1000;
       try {
         while (!signal?.aborted && Date.now() < deadline) {
-          const panes = await livePanes(exec);
+          const panes = await listPanes(exec);
           const ready: Ready[] = [];
           let stillOpen = 0;
           for (const id of ids) {
@@ -430,12 +431,13 @@ export default function (pi: ExtensionAPI) {
   });
 
   // ---- shutdown: nobody is left to collect orphaned subagents ----
+  // (managed tasks are their owner's to close: graph leaves running nodes working for the next /graph-start)
   pi.on("session_shutdown", async (_event, ctx) => {
     stopPoller();
     const stateCwd = defaultStateCwd(ctx);
     const root = rootOf(ctx);
     const tree = await listTree(stateCwd, root);
-    for (const t of mine(ctx, tree)) {
+    for (const t of mineUnmanaged(ctx, tree)) {
       if (t.status === "closed") continue;
       try {
         const closedIds = await closeTask({ exec, ctx }, t, { stateCwd, tree });

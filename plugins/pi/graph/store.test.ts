@@ -447,3 +447,36 @@ test("remediate creates a validation-only node only when the spec asks for one",
     }
   });
 });
+
+test("a fix for a failed validation-only check keeps the check's validator and re-verifies its items", () => {
+  withTempDir((dir) => {
+    const store = init(dir, { id: "0001-rem-qa", goal: "Remediation" });
+    try {
+      applyGraph(store, {
+        nodes: [
+          { id: "n0", task_description: "base", definition_of_done: "done" },
+          { id: "qa", input_node_ids: ["n0"], task_description: "qa", definition_of_done: "1. DELETE /api/me returns 204", validation_only: true, validator_agent: "api-qa" },
+        ],
+      });
+      patchMeta(store, { status: "RUNNING" });
+      transition(store, "n0", "WAITING", "WORKING");
+      transition(store, "n0", "WORKING", "VALIDATING");
+      transition(store, "n0", "VALIDATING", "DONE");
+      transition(store, "qa", "WAITING", "WORKING");
+      transition(store, "qa", "WORKING", "VALIDATING");
+      transition(store, "qa", "VALIDATING", "FAILED", { failure_phase: "validation", failure_reason: "x" });
+
+      assert.throws(
+        () => remediate(store, "qa", { id: "qa-fix1", task_description: "fix realm", definition_of_done: "realm fixed", validator_agent: "security-reviewer" }),
+        /validator_agent must stay "api-qa"/,
+      );
+      const spec = { id: "qa-fix1", task_description: "fix realm", definition_of_done: "realm fixed" };
+      const fix = remediate(store, "qa", spec);
+      assert.equal(fix.validator_agent, "api-qa");
+      assert.match(fix.definition_of_done, /^realm fixed\n\nAlso re-verify every item of the check this node replaces \(qa\):\n1\. DELETE \/api\/me returns 204$/);
+      assert.equal(remediate(store, "qa", spec).id, "qa-fix1", "re-running the same command is idempotent");
+    } finally {
+      store.close();
+    }
+  });
+});

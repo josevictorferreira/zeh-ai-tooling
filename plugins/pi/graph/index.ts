@@ -14,17 +14,18 @@ import {
   closeTask,
   defaultStateCwd,
   findOnPath,
+  killPaneAndWait,
   launchTask,
   readTaskStatus,
   sendToTask,
   tmuxName,
 } from "../subagents/api";
-import { killPane, livePanes, type Exec } from "../subagents/tmux";
+import { livePanes, type Exec } from "../subagents/tmux";
 import { chooseModel, countOpenByModel, readPool } from "../subagents/pool.ts";
 import { registerTypes, resolveSkills, resolveType, type SubagentType } from "../subagents/types";
 import { checkGitRepo, checkDag, discoverAgentNames } from "./preflight.ts";
 import { formatEvent, readEvents } from "./events.ts";
-import { cleanGraphBranches, mergeResultBranch, revParse } from "./git.ts";
+import { cleanGraphBranches, defaultStateDir, mainCheckoutGitWritePattern, mergeResultBranch, revParse } from "./git.ts";
 import { GraphHarness, type GraphRunner } from "./harness.ts";
 import { buildKickoffPrompt, buildMergeReview } from "./prompts.ts";
 import { renderAscii, renderMermaid, renderSummaryLine, renderWidgetLines } from "./render.ts";
@@ -71,6 +72,9 @@ function registerChildGuard(
   // Validators may write scratch files (QA scripts, screenshots, logs) outside the repository.
   const scratchRoots = [tmpdir(), "/tmp", ...(scratchDir ? [scratchDir] : [])];
   const blockedBash = blockedBashPattern(graphDir);
+  // graph dirs are <repo>/.agents/graphs/<id>
+  const repoDir = resolve(graphDir, "..", "..", "..");
+  const mainCheckoutWrite = mainCheckoutGitWritePattern(repoDir);
   pi.on("tool_call", (event, ctx) => {
     if (role === "validation") {
       if (isToolCallEventType("edit", event)) {
@@ -142,6 +146,15 @@ function registerChildGuard(
         return {
           block: true,
           reason: "Blocked: graph subagents may not access graph/cli.ts, graph.db, or graph.json.",
+        };
+      }
+      if (mainCheckoutWrite.test(event.input.command)) {
+        return {
+          block: true,
+          reason:
+            "Blocked: " + repoDir + " is the user's own checkout; graph subagents may only read it " +
+            "(git log/show/diff/status). Run git commands that change anything in your worktree (" + ctx.cwd + ") instead. " +
+            "If a read-only command was blocked because it shares a line with a git write, run them as separate calls.",
         };
       }
     }
@@ -312,8 +325,11 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function makeSubagentRunner(exec: Exec, ctx: ExtensionContext): GraphRunner {
+function makeSubagentRunner(exec: Exec, ctx: ExtensionContext, graphId: string): GraphRunner {
   const stateCwd = defaultStateCwd(ctx);
+  // One registry root per graph, not per Pi session: after a Pi restart the new
+  // harness still finds (and keeps polling) the nodes that kept running.
+  const root = "graph-" + graphId;
   // Pane of every task this runner launched: closing must still kill it when the
   // task record is gone (e.g. a home sync replaced ~/.pi/agent), or a respawn
   // would run beside the old session in the same worktree.
@@ -332,6 +348,7 @@ function makeSubagentRunner(exec: Exec, ctx: ExtensionContext): GraphRunner {
           window: req.window,
           env: req.env,
           managed: true,
+          root,
           extensions: [EXT_ENTRY],
         },
       );
@@ -343,7 +360,7 @@ function makeSubagentRunner(exec: Exec, ctx: ExtensionContext): GraphRunner {
       };
     },
     async poll(taskId) {
-      const st = await readTaskStatus({ exec, ctx }, taskId, { stateCwd });
+      const st = await readTaskStatus({ exec, ctx }, taskId, { stateCwd, root });
       if (!st) return undefined;
       return {
         status: st.record.status,
@@ -356,13 +373,14 @@ function makeSubagentRunner(exec: Exec, ctx: ExtensionContext): GraphRunner {
       };
     },
     async send(taskId, message, opts) {
-      await sendToTask({ exec, ctx }, taskId, message, { stateCwd, steer: opts?.steer });
+      await sendToTask({ exec, ctx }, taskId, message, { stateCwd, root, steer: opts?.steer });
     },
     async close(taskId) {
-      const closed = await closeTask({ exec, ctx }, taskId, { stateCwd });
+      const closed = await closeTask({ exec, ctx }, taskId, { stateCwd, root });
       const pane = panes.get(taskId);
+      // throws while the pane may still run: the harness then waits before relaunching
+      if (closed.length === 0 && pane) await killPaneAndWait(exec, pane);
       panes.delete(taskId);
-      if (closed.length === 0 && pane) await killPane(exec, pane);
     },
     async readUsage(sessionFile) {
       return readSessionUsage(sessionFile);
@@ -664,13 +682,13 @@ export default function graphExtension(pi: ExtensionAPI) {
         activeHarness = undefined;
       }
 
-      const runner = makeSubagentRunner(exec, ctx);
+      const runner = makeSubagentRunner(exec, ctx, id);
       const harness = new GraphHarness({
         repoDir,
         graphDir,
         cliPath: CLI_PATH,
         nodeBin: process.execPath,
-        agentDir: getAgentDir(),
+        stateDir: defaultStateDir(),
         runner,
         callbacks: {
           onSnapshot: (s) => updateUi(ctx, s),

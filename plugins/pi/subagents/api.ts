@@ -18,7 +18,7 @@ import {
   writeTask,
   type TaskRecord,
 } from "./state";
-import { killPane, livePanes, paneSession, serverEnvironment, shellQuote, spawnPane, type Exec } from "./tmux";
+import { killPane, listPanes, livePanes, paneSession, serverEnvironment, shellQuote, spawnPane, type Exec } from "./tmux";
 import { buildSystemPrompt, resolveSkills, resolveType, type SubagentType } from "./types";
 import { chooseModel, countOpenByModel, POOL_FULL, readPool } from "./pool.ts";
 
@@ -27,7 +27,7 @@ import { chooseModel, countOpenByModel, POOL_FULL, readPool } from "./pool.ts";
 // round-robin counters) lives on globalThis because Pi may load each extension
 // through its own jiti module graph.
 
-const CLOSE_WAIT_MS = 3000;
+const CLOSE_WAIT_MS = 10_000;
 const DEFAULT_RESULT_CAP = 16 * 1024;
 // Set per pane by the launcher or by tmux itself; never forwarded from the launcher.
 const NOT_FORWARDED = /^(PI_SUBAGENT_.*|TMUX|TMUX_PANE|TERM|TERM_PROGRAM|TERM_PROGRAM_VERSION|SHLVL|PWD|OLDPWD|_)$/;
@@ -89,8 +89,14 @@ export interface LaunchOptions {
   env?: Record<string, string>;
   /** tmux window name inside the root's session; defaults to "subagents". */
   window?: string;
-  /** Owned by another extension (skipped by subagents poller and model-facing tools). */
+  /** Owned by another extension (skipped by subagents poller, model-facing tools and shutdown). */
   managed?: boolean;
+  /**
+   * Registry root for the task record; defaults to the launcher's root session.
+   * An owner that outlives one Pi session (graph) passes a stable root so a
+   * restarted launcher finds its still-running tasks again.
+   */
+  root?: string;
   /** Extra extension entry paths to pass with `-e` when running outside Pi's discovery dirs. */
   extensions?: string[];
   /**
@@ -204,7 +210,7 @@ export async function launchTask(deps: SubagentDeps, opts: LaunchOptions): Promi
   if (!piBin) throw new Error("`pi` not found on PATH");
   if (!tmuxBin) throw new Error("`tmux` not found on PATH");
 
-  const root = rootOf(ctx);
+  const root = opts.root ?? rootOf(ctx);
   const id = newTaskId();
   const now = new Date().toISOString();
   let preferred = opts.model;
@@ -278,7 +284,8 @@ export async function launchTask(deps: SubagentDeps, opts: LaunchOptions): Promi
   let tmuxSession: string;
   try {
     ({ paneId, session: tmuxSession } = await enqueueSpawn(async () => spawnPane(exec, {
-      root,
+      // the tmux session follows the launcher, whatever root the record uses
+      root: rootOf(ctx),
       session: await paneSession(exec, process.env.TMUX_PANE),
       name: await tmuxName(exec, ctx),
       title: opts.title,
@@ -322,16 +329,35 @@ export async function closeTask(
       closed.push(...(await closeTask(deps, d, { stateCwd, tree: [], root: d.rootSessionId })));
     }
   }
-  if (record.paneId && record.status !== "closed") {
-    await killPane(exec, record.paneId);
-    const deadline = Date.now() + CLOSE_WAIT_MS;
-    while (Date.now() < deadline && (await livePanes(exec)).has(record.paneId)) {
-      await new Promise((r) => setTimeout(r, 200));
-    }
-  }
+  if (record.paneId && record.status !== "closed") await killPaneAndWait(exec, record.paneId);
   await updateTask(stateCwd, record.rootSessionId, record.id, { status: "closed", closedAt: new Date().toISOString() });
   closed.push(record.id);
   return closed;
+}
+
+/**
+ * Kill a pane and wait until tmux confirms it is gone. A kill that times out
+ * under load is retried; throws when the pane may still be running, so the
+ * caller never starts a replacement beside it.
+ */
+export async function killPaneAndWait(exec: Exec, paneId: string): Promise<void> {
+  const deadline = Date.now() + CLOSE_WAIT_MS;
+  let lastError: unknown;
+  for (;;) {
+    try {
+      await killPane(exec, paneId);
+      lastError = undefined;
+    } catch (err) {
+      lastError = err;
+    }
+    const panes = await listPanes(exec);
+    if (panes && !panes.has(paneId)) return;
+    if (Date.now() >= deadline) break;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error(
+    "pane " + paneId + " may still be running" + (lastError instanceof Error ? ": " + lastError.message : ""),
+  );
 }
 
 export async function sendToTask(
@@ -362,8 +388,9 @@ export async function readTaskStatus(
   const root = opts?.root ?? rootOf(ctx);
   const record = await readTask(stateCwd, root, taskId);
   if (!record) return undefined;
-  const panes = opts?.panes ?? (await livePanes(exec));
-  const paneAlive = record.paneId ? panes.has(record.paneId) : false;
+  const panes = opts?.panes ?? (await listPanes(exec));
+  // tmux not answering says nothing about the pane: report it alive and let the next poll decide
+  const paneAlive = record.paneId ? (panes ? panes.has(record.paneId) : true) : false;
   const result = await readResult(stateCwd, root, record.id, opts?.maxResultBytes ?? DEFAULT_RESULT_CAP);
   return { record, paneAlive, result };
 }

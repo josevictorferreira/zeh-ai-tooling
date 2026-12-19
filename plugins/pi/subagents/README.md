@@ -100,7 +100,7 @@ The pane and partial work are kept. The error after the last retry is handed bac
 State lives outside the repository, keyed like skill-state's checkpoints:
 
 ```
-~/.pi/agent/subagents/<cwd slug>/<rootSessionId>/tasks/
+$XDG_STATE_HOME/pi/subagents/<cwd slug>/<rootSessionId>/tasks/   (default ~/.local/state/pi; PI_STATE_DIR overrides)
   <taskId>.json        status, parent, type, title, pane, model, turns…
   <taskId>.result.md   last final assistant text (overwritten each turn)
   <taskId>.inbox.jsonl follow-ups from subagent_send
@@ -131,7 +131,7 @@ When this extension is loaded from a repo checkout with `-e` (as opposed to `~/.
 Sibling extensions (such as [`graph`](../graph/)) can drive `subagents` programmatically via `api.ts` and `types.ts`:
 
 - `registerTypes(defs)` (`types.ts`): registers additional built-in types on `globalThis[Symbol.for("my-pi-agent-plugins.subagents.types")]` so they resolve across Pi's per-extension module graphs and remain overridable by `~/.pi/agent/subagents/<type>.md`.
-- `launchTask`, `closeTask`, `sendToTask`, `readTaskStatus` (`api.ts`): support `managed: true` (omits the task from `subagents`'s own poller and model-facing tools while still closing it on `session_shutdown`), `cwd` (run the pane in a worktree), `stateCwd` / `PI_SUBAGENT_STATE_CWD` (keep task files under the root repo's state directory), `window` (place panes in a dedicated tmux window), `extraEnv`, and `extensions`. `sendToTask(..., { steer: true })` makes a busy child take the message as a steer (between tool calls) instead of a follow-up after its turn.
+- `launchTask`, `closeTask`, `sendToTask`, `readTaskStatus` (`api.ts`): support `managed: true` (omits the task from `subagents`'s own poller, model-facing tools and `session_shutdown`: the owner closes it), `root` (registry root for the record instead of the launcher's session, so an owner that outlives one Pi session finds its tasks again), `cwd` (run the pane in a worktree), `stateCwd` / `PI_SUBAGENT_STATE_CWD` (keep task files under the root repo's state directory), `window` (place panes in a dedicated tmux window), `extraEnv`, and `extensions`. `sendToTask(..., { steer: true })` makes a busy child take the message as a steer (between tool calls) instead of a follow-up after its turn.
 
 ## Limits and failure policy
 
